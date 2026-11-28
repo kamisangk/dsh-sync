@@ -116,7 +116,7 @@ flush('backup data management modal');
 
 render({0: 'sync', 1: {...settings, webdavAutoApply: true}, 2: draft, 9: ''});
 const action = calls.find(node => node.type === 'button' && node.props.className === 'kds-primary');
-if (!action || action.props.children[0] !== 'sync') throw new Error('the sync button label changed when auto install was on');
+if (!action || !['sync', 'sync_all'].includes(action.props.children[0])) throw new Error('the primary sync button label changed when auto install was on');
 flush('sync page with auto install on');
 
 console.log(`module id: ${registered.id}`);
