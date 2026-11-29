@@ -541,7 +541,7 @@ window.__ModuleLoader__.load({
       .kds-sync button.kds-sm{min-height:27px;padding:2px 10px;font-size:12px;border-radius:7px}
       .kds-sync .kds-mod-drawer{padding:12px 16px 14px 56px;background:rgba(0,0,0,.14);border-block-start:1px solid var(--dsw-alias-border-l1);display:grid;gap:10px}
       .kds-sync .kds-foot-hint{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 14px;padding:0 4px;font-size:12px;color:var(--dsw-alias-label-secondary);opacity:.8}
-      @media (max-width:780px){.kds-sync .kds-mod-row{grid-template-columns:1fr auto;gap:8px}.kds-sync .kds-mod-drawer{padding-inline-start:16px}}
+      @media (max-width:520px){.kds-sync .kds-mod-row{grid-template-columns:1fr auto;gap:8px}.kds-sync .kds-mod-drawer{padding-inline-start:16px}}
     `;
 
     // ---- helpers ------------------------------------------------------
@@ -1679,12 +1679,15 @@ window.__ModuleLoader__.load({
                     type: 'number', min: 1, max: 50, step: 1, inputMode: 'numeric',
                     className: 'kds-compact-ctl kds-num-compact',
                     'aria-label': t('retention'),
-                    value: String(retentionNum > 0 ? retentionNum : 10),
+                    defaultValue: String(retentionNum > 0 ? retentionNum : 10),
+                    key: `ret-${retentionNum}`,
                     disabled: !!busy || dirty || !backupEnabled,
-                    onChange: event => {
+                    onBlur: event => {
                       const n = Math.max(1, Math.min(50, Math.round(Number(event.target.value) || 10)));
+                      event.target.value = String(n);
                       if (n !== retentionNum) updateAutomation({retention: n});
                     },
+                    onKeyDown: event => { if (event.key === 'Enter') event.currentTarget.blur(); },
                   }),
                   t('keep_suffix') && h('span', null, t('keep_suffix')))),
               h('div', {className: 'kds-policy-right'},
