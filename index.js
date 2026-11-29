@@ -48,7 +48,7 @@ export function nextClockDelayMs(now, timeStr = '00:00', weekday = null) {
   }
   return Math.max(1_000, target.getTime() - now.getTime());
 }
-const DIRECTIONS = ['both', 'upload', 'download'];
+const DIRECTIONS = ['both', 'upload', 'download', 'off'];
 
 /** The address and folder fields are what the user configures; the URL is their join. */
 export function splitWebdavUrl(value) {
@@ -666,6 +666,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           return modRemember(items, {overview});
         }
         if (input.action === 'sync') {
+          if (modDir === 'off') throw new RequestError('This module is disabled. Choose a sync direction first.');
           plan = undefined;
           const here = await collectModuleData(activeCategory, modulePaths());
           let published;
@@ -746,6 +747,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         return remember(items, extra);
       }
       if (input.action === 'sync') {
+        if (direction === 'off') throw new RequestError('This module is disabled. Choose a sync direction first.');
         const target = isGit ? `${settings.git.repo} @ ${settings.git.branch}` : settings.url;
         if ((input.expectedDirection !== undefined && input.expectedDirection !== direction) ||
             (input.expectedTarget !== undefined && input.expectedTarget !== target)) {
@@ -871,6 +873,8 @@ export function createScheduler(operation, {unitMs = 60_000, now = () => new Dat
       if (!configured || !current.automation?.syncEnabled) return;
       for (const cat of [CATEGORY, ...MODULE_CATEGORIES]) {
         if (stopped) break;
+        const catDir = cat === CATEGORY ? current.direction : current.modules?.[cat]?.direction;
+        if (catDir === 'off') continue;
         try { await operation(cat === CATEGORY ? {action: 'sync'} : {action: 'sync', category: cat}); }
         catch (err) { onError?.('sync', cat, err); }
       }
@@ -986,7 +990,7 @@ export function apply(ctx) {
         backupEnabled: {type: 'boolean', description: 'automation: enable or disable remote backups.'},
         syncIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic sync interval in minutes (0 = manual only).'},
         backupIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic remote backup interval in minutes (0 = manual only).'},
-        direction: {type: 'string', enum: ['upload', 'download', 'both'], description: 'direction: sync rule for the current target.'},
+        direction: {type: 'string', enum: ['upload', 'download', 'both', 'off'], description: 'direction: sync rule for the current target.'},
         transport: {type: 'string', enum: ['webdav', 'git'], description: 'configure: transport to activate.'},
         git: {type: 'object', required: ['repo'], additionalProperties: false, properties: {
           repo: {type: 'string'}, branch: {type: 'string'}, auth: {type: 'string', enum: ['ssh', 'https']},
