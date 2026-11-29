@@ -713,7 +713,9 @@ async function readInput(req) {
 }
 
 export function apply(ctx) {
-  const operation = syncService(ctx.pluginManager, ctx.credentials);
+  const profile = ctx.get?.('profileContext') ?? ctx.profileContext;
+  const paths = profile ? {profileDir: profile.dir, dshHome: profile.home} : {};
+  const operation = syncService(ctx.pluginManager, ctx.credentials, createDav, createGit, paths);
   ctx.effect(() => ctx.tools.register({
     name: 'dsh_plugin_sync',
     description: 'Synchronize this machine\'s DeepSeek Harness plugin inventory over WebDAV or Git. ' +
