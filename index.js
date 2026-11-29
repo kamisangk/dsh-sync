@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createDav, DavError } from './lib/core.js';
-import { CATEGORY, SNAPSHOT_ID, assertCategory, collectPluginFiles, deleteLocal, describeSnapshot, listLocal, localSnapshotStats, parsePluginList, pruneLocal, readLocal, restoreItems, snapshotId, snapshotName, writeLocal } from './lib/backup.js';
+import { CATEGORY, SNAPSHOT_ID, assertCategory, collectPluginFiles, describeSnapshot, parsePluginList, restoreItems, snapshotId, snapshotName } from './lib/backup.js';
 import { MODULE_CATEGORIES, applyModuleItems, collectModuleData, parseModuleSnapshotItems, reconcileModule } from './lib/modules.js';
 import { createGit, GitError } from './lib/git.js';
 import { planReconciliation } from './lib/reconcile.js';
@@ -12,8 +12,6 @@ const KEY = 'kamisangk-dsh-sync/webdav';
 const DEFAULTS = {address: '', dir: '', url: '', username: '', password: '', retention: 10, autoApply: false};
 const MAX_BODY = 32 * 1024;
 const PLAN_TTL = 10 * 60_000;
-/** Local snapshots kept as a staging copy next to the profile; the remote copy is the one retention trims. */
-const LOCAL_KEEP = 10;
 
 class RequestError extends Error {}
 
@@ -64,54 +62,32 @@ export function syncService(manager, credentials, connect = createDav, connectGi
   let busy = false;
   // Tests hand over an isolated profile directory; the Host always leaves `paths` empty.
   const profileDir = () => paths.profileDir ?? process.env.DSH_PROFILE_DIR ?? process.env.DSH_PROFILE ?? process.cwd();
-  const backupBase = () => paths.backupRoot ?? join(profileDir(), '.dsh-sync', 'backups');
-  const backupRoot = (category = CATEGORY) => join(backupBase(), assertCategory(category));
-  const listLocalAll = async (category = CATEGORY) => {
-    const cat = assertCategory(category);
-    const scoped = await listLocal(backupRoot(cat));
-    const legacy = cat === CATEGORY ? await listLocal(backupBase()) : [];
-    return [...new Set([...scoped, ...legacy])].sort().reverse();
-  };
-  const readLocalAny = async (category, id) => {
-    const cat = assertCategory(category);
-    const direct = await readLocal(backupRoot(cat), id, cat);
-    if (direct || cat !== CATEGORY) return direct;
-    return await readLocal(backupBase(), id, cat);
-  };
-  const localStatsAny = async (category, id) => {
-    const cat = assertCategory(category);
-    const direct = await localSnapshotStats(backupRoot(cat), id, cat);
-    if (direct || cat !== CATEGORY) return direct;
-    return await localSnapshotStats(backupBase(), id, cat);
-  };
-  const deleteLocalAny = async (category, ids) => {
-    const cat = assertCategory(category);
-    const removedScoped = await deleteLocal(backupRoot(cat), ids);
-    const removedLegacy = cat === CATEGORY ? await deleteLocal(backupBase(), ids) : [];
-    return [...new Set([...removedScoped, ...removedLegacy])];
-  };
   const local = async () => inventory(await manager.listBundles(), await manager.listPlugins());
-  /** Snapshots the module configuration the machine has right now, locally and ready to upload. */
   const modulePaths = () => ({profileDir: profileDir(), dshHome: paths.dshHome, skillsDir: paths.skillsDir});
-  const writeScopedSnapshot = async (cat, files) => {
-    const taken = new Set(await listLocalAll(cat));
+  const issuedIds = new Set();
+  const nextSnapshotId = (avoidId = '') => {
     const base = Date.now();
     let stamp = 0;
-    while (taken.has(snapshotId(new Date(base + stamp * 1_000)))) stamp += 1;
-    const id = snapshotId(new Date(base + stamp * 1_000));
-    await writeLocal(backupRoot(cat), id, files, cat);
-    await pruneLocal(backupRoot(cat), (await listLocal(backupRoot(cat))).slice(0, LOCAL_KEEP));
-    return {id, files, entry: describeSnapshot(id, files, new Date().toISOString(), cat)};
+    let id = snapshotId(new Date(base));
+    while (id === avoidId || issuedIds.has(id)) {
+      stamp += 1;
+      id = snapshotId(new Date(base + stamp * 1_000));
+    }
+    issuedIds.add(id);
+    if (issuedIds.size > 128) issuedIds.clear();
+    return id;
   };
-  const takeSnapshot = async (entries, category = CATEGORY) => {
+  const buildSnapshot = async (entries, category = CATEGORY, avoidId = '') => {
     const cat = assertCategory(category);
     const files = await collectPluginFiles(profileDir(), entries);
-    return await writeScopedSnapshot(cat, files);
+    const id = nextSnapshotId(avoidId);
+    return {id, files, entry: describeSnapshot(id, files, new Date().toISOString(), cat)};
   };
-  const takeModuleSnapshot = async (category, preCollected) => {
+  const buildModuleSnapshot = async (category, preCollected, avoidId = '') => {
     const cat = assertCategory(category);
     const data = preCollected ?? await collectModuleData(cat, modulePaths());
-    return {data, ...(await writeScopedSnapshot(cat, data.files))};
+    const id = nextSnapshotId(avoidId);
+    return {data, id, files: data.files, entry: describeSnapshot(id, data.files, new Date().toISOString(), cat)};
   };
   const readSettings = async () => {
     const [webdav, git, target] = await Promise.all([KEY, GIT_KEY, TARGET_KEY].map(key => credentials.readRecord(key)));
@@ -354,41 +330,18 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           if (!(error instanceof DavError || error instanceof GitError)) throw error;
           problem = error.message;
         }
-        const localIds = await listLocalAll(category);
-        const remoteMap = new Map(snapshots.map(item => [item.id, item]));
-        const localSet = new Set(localIds);
-        const allIds = [...new Set([...remoteMap.keys(), ...localIds])].sort().reverse();
-        const items = [];
-        for (const id of allIds) {
-          const remoteItem = remoteMap.get(id);
-          const hasLocal = localSet.has(id);
-          if (remoteItem) {
-            const totalBytes = Number.isSafeInteger(remoteItem.totalBytes)
-              ? remoteItem.totalBytes
-              : remoteItem.files.reduce((sum, f) => sum + f.bytes, 0);
-            items.push({
-              id,
-              name: remoteItem.name ?? snapshotName(category, id),
-              createdAt: remoteItem.createdAt,
-              totalBytes,
-              fileCount: remoteItem.files.length,
-              location: hasLocal ? 'both' : 'remote',
-              files: remoteItem.files,
-            });
-          } else {
-            const stats = await localStatsAny(category, id);
-            items.push({
-              id,
-              name: stats?.name ?? snapshotName(category, id),
-              createdAt: stats?.createdAt ?? null,
-              totalBytes: stats?.totalBytes ?? 0,
-              fileCount: stats?.fileCount ?? 0,
-              location: 'local',
-              files: [],
-            });
-          }
-        }
-        return {category, items, snapshots, local: localIds, retention: settings.retention, ...(problem ? {error: problem} : {})};
+        const items = snapshots.map(remoteItem => ({
+          id: remoteItem.id,
+          name: remoteItem.name ?? snapshotName(category, remoteItem.id),
+          createdAt: remoteItem.createdAt,
+          totalBytes: Number.isSafeInteger(remoteItem.totalBytes)
+            ? remoteItem.totalBytes
+            : remoteItem.files.reduce((sum, f) => sum + f.bytes, 0),
+          fileCount: remoteItem.files.length,
+          location: 'remote',
+          files: remoteItem.files,
+        }));
+        return {category, items, snapshots, retention: settings.retention, ...(problem ? {error: problem} : {})};
       };
       if (input.action === 'backups') {
         const category = resolveCategory(input.category);
@@ -396,29 +349,28 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       }
       if (input.action === 'backup_create') {
         const category = resolveCategory(input.category);
+        if (settings.retention <= 0) {
+          throw new RequestError('Remote backup retention is 0. Increase retention in Connection settings first.');
+        }
         let backup;
         try {
           if (category === CATEGORY) {
             const here = await local();
-            backup = await takeSnapshot(here.entries, category);
+            backup = await buildSnapshot(here.entries, category);
           } else {
-            backup = await takeModuleSnapshot(category);
+            backup = await buildModuleSnapshot(category);
           }
         } catch (error) {
-          throw new RequestError(error instanceof Error ? error.message : 'Could not back up the configuration.');
+          throw new RequestError(error instanceof Error ? error.message : 'Could not collect configuration for backup.');
         }
-        let uploaded = false;
-        if (settings.retention > 0) {
-          try {
-            await dav.backupWrite(backup.entry, backup.files, settings.retention, category);
-            uploaded = true;
-          } catch (error) {
-            throw new RequestError(error instanceof Error ? error.message : 'Could not upload the plugin backup.');
-          }
+        try {
+          await dav.backupWrite(backup.entry, backup.files, settings.retention, category);
+        } catch (error) {
+          throw new RequestError(error instanceof Error ? error.message : 'Could not upload the remote backup.');
         }
         return {
           category, id: backup.id, name: backup.entry.name,
-          totalBytes: backup.entry.totalBytes, uploaded,
+          totalBytes: backup.entry.totalBytes, uploaded: true,
           listing: await buildBackupListing(category),
         };
       }
@@ -428,22 +380,18 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           throw new RequestError('Select at least one valid backup id to delete.');
         }
         const ids = [...new Set(input.ids)];
-        const deleteLocalFlag = input.deleteLocal !== false;
         let removed = [];
-        let remoteError;
         if (typeof dav.backupDelete === 'function') {
           try {
             const outcome = await dav.backupDelete(ids, category);
             removed = outcome.removed ?? [];
           } catch (error) {
             if (!(error instanceof DavError || error instanceof GitError)) throw error;
-            remoteError = error.message;
+            throw new RequestError(error.message);
           }
         }
-        const localRemoved = deleteLocalFlag ? await deleteLocalAny(category, ids) : [];
-        if (remoteError && localRemoved.length === 0) throw new RequestError(remoteError);
         const listing = await buildBackupListing(category);
-        return {category, removed, localRemoved, ...listing, ...(remoteError ? {error: remoteError} : {})};
+        return {category, removed, ...listing};
       }
       if (input.action === 'restore') {
         const category = resolveCategory(input.category);
@@ -452,16 +400,21 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         let files;
         try { files = await dav.backupFetch(id, category); } catch (error) {
           if (!(error instanceof DavError || error instanceof GitError)) throw error;
-          files = await readLocalAny(category, id);
-          if (!files) throw new RequestError(error.message);
+          throw new RequestError(error.message);
         }
         if (category !== CATEGORY) {
           let desired;
           try { desired = parseModuleSnapshotItems(category, files); }
           catch { throw new RequestError(`This backup has no usable ${category} data.`); }
-          let safety;
-          try { safety = await takeModuleSnapshot(category); } catch (error) {
-            throw new RequestError(error instanceof Error ? error.message : 'Could not back up the current configuration.');
+          let safetyId = null;
+          if (settings.retention > 0) {
+            try {
+              const safety = await buildModuleSnapshot(category, undefined, id);
+              await dav.backupWrite(safety.entry, safety.files, settings.retention, category);
+              safetyId = safety.id;
+            } catch (error) {
+              throw new RequestError(error instanceof Error ? error.message : 'Could not upload pre-restore backup.');
+            }
           }
           const outcomes = await applyModuleItems(category, desired.map(remoteItem => ({kind: 'install', remote: remoteItem})), modulePaths());
           const afterLocal = await collectModuleData(category, modulePaths());
@@ -478,17 +431,22 @@ export function syncService(manager, credentials, connect = createDav, connectGi
             lastRestore: {at: new Date().toISOString(), id},
           };
           await saveModuleState(category, {baseline: summary.baseline, overview: nextOverview});
-          return {id, category, outcomes, extra: [], overview: nextOverview, safety: safety.id};
+          return {id, category, outcomes, extra: [], overview: nextOverview, ...(safetyId ? {safety: safetyId} : {})};
         }
         let desired;
         try { desired = parsePluginList(files['plugins.json'] ?? Buffer.alloc(0)); } catch {
           throw new RequestError('This backup has no usable plugin list.');
         }
         const here = await local();
-        // The current state is snapshotted first so a restore can itself be undone.
-        let safety;
-        try { safety = await takeSnapshot(here.entries, category); } catch (error) {
-          throw new RequestError(error instanceof Error ? error.message : 'Could not back up the plugin configuration.');
+        let safetyId = null;
+        if (settings.retention > 0) {
+          try {
+            const safety = await buildSnapshot(here.entries, category, id);
+            await dav.backupWrite(safety.entry, safety.files, settings.retention, category);
+            safetyId = safety.id;
+          } catch (error) {
+            throw new RequestError(error instanceof Error ? error.message : 'Could not upload pre-restore backup.');
+          }
         }
         const {items, extra} = restoreItems(here.entries, desired);
         const outcomes = await applyItems(items);
@@ -497,7 +455,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           ...state.overview, outcomes, lastApply: applicationSummary(outcomes),
           lastRestore: {at: new Date().toISOString(), id},
         });
-        return {id, category, outcomes, extra, overview, safety: safety.id};
+        return {id, category, outcomes, extra, overview, ...(safetyId ? {safety: safetyId} : {})};
       }
       function directional(items) {
         return items.filter(item => item.kind === 'conflict' || item.kind === 'manual' ||
@@ -574,11 +532,8 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         if (input.action === 'sync') {
           plan = undefined;
           const here = await collectModuleData(activeCategory, modulePaths());
-          let backup;
-          try { backup = await takeModuleSnapshot(activeCategory, here); } catch (error) {
-            throw new RequestError(error instanceof Error ? error.message : 'Could not back up the configuration.');
-          }
           let published;
+          let backupId = null;
           let backupUploaded = false;
           if (modMayUpload) {
             const currentRemote = await dav.readModule(activeCategory);
@@ -587,7 +542,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
             const localWillAutoApply = modMayDownload && autoApply && modDirectional(preview.items).some(i => i.kind === 'install');
             if (settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
               try {
+                const backup = await buildModuleSnapshot(activeCategory, here);
                 await dav.backupWrite(backup.entry, backup.files, settings.retention, activeCategory);
+                backupId = backup.id;
                 backupUploaded = true;
               } catch (error) {
                 throw new RequestError(error instanceof Error ? error.message : 'Could not upload the configuration backup.');
@@ -604,10 +561,10 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           const {items, overview} = await modRecord(afterLocal.items, published.items, {
             outcomes,
             lastSync: {at: new Date().toISOString(), added: published.added ?? 0, updated: published.updated ?? 0},
-            lastBackup: {at: new Date().toISOString(), id: backup.id, uploaded: backupUploaded},
+            lastBackup: {at: new Date().toISOString(), id: backupId, uploaded: backupUploaded},
             ...(outcomes.length ? {lastApply: applicationSummary(outcomes)} : {}),
           });
-          return modRemember(items, {overview, added: published.added ?? 0, updated: published.updated ?? 0, outcomes, backup: backup.id});
+          return modRemember(items, {overview, added: published.added ?? 0, updated: published.updated ?? 0, outcomes, ...(backupId ? {backup: backupId} : {})});
         }
         if (input.action === 'apply' || input.action === 'resolve') {
           if (!plan || plan.id !== input.id || plan.category !== activeCategory || Date.now() - plan.at > PLAN_TTL) {
@@ -663,12 +620,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         const here = await local();
         // The backup runs before anything reaches the remote manifest: a failure blocks the sync
         // instead of leaving the remote with no copy of the configuration that is about to change.
-        let backup;
-        try { backup = await takeSnapshot(here.entries, CATEGORY); } catch (error) {
-          throw new RequestError(error instanceof Error ? error.message : 'Could not back up the plugin configuration.');
-        }
         const mode = mayUpload ? await dav.mode() : undefined;
         let published;
+        let backupId = null;
         let backupUploaded = false;
         if (mayUpload) {
           const currentRemote = await dav.read();
@@ -677,7 +631,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           const localWillAutoApply = mayDownload && autoApply && directional(preview.items).some(item => item.kind === 'install');
           if (settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
             try {
+              const backup = await buildSnapshot(here.entries, CATEGORY);
               await dav.backupWrite(backup.entry, backup.files, settings.retention, CATEGORY);
+              backupId = backup.id;
               backupUploaded = true;
             } catch (error) {
               throw new RequestError(error instanceof Error ? error.message : 'Could not upload the plugin backup.');
@@ -692,10 +648,10 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         const {added = 0, updated = 0} = published;
         const {items, ...extra} = await record(await local(), published, {
           ...state.overview, outcomes, lastSync: {at: new Date().toISOString(), added, updated},
-          lastBackup: {at: new Date().toISOString(), id: backup.id, uploaded: backupUploaded},
+          lastBackup: {at: new Date().toISOString(), id: backupId, uploaded: backupUploaded},
           ...(outcomes.length ? {lastApply: applicationSummary(outcomes)} : {}),
         }, mode);
-        return remember(items, {...extra, added, updated, outcomes, backup: backup.id});
+        return remember(items, {...extra, added, updated, outcomes, ...(backupId ? {backup: backupId} : {})});
       }
       if (input.action === 'apply' || input.action === 'resolve') {
         if (!plan || plan.id !== input.id || Date.now() - plan.at > PLAN_TTL) throw new RequestError('This plan expired. Preview again.');

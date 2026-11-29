@@ -330,30 +330,26 @@ test('state keyed on the URL text with a trailing slash is still found and migra
     'the next write lands on the normalized key');
 });
 
-test('sync snapshots the plugin configuration before publishing it', async () => {
+test('sync snapshots the plugin configuration remotely before publishing it', async () => {
   const {op, save, profile, backups, remote} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}], remote: []});
   await save();
   const synced = await op({action: 'sync'});
-  const local = await readdir(join(profile, '.dsh-sync', 'backups', 'plugins'));
-  assert.equal(local.length, 1, 'one local snapshot exists');
-  assert.equal(local[0], synced.backup, 'the reported id names the local folder');
+  await assert.rejects(readdir(join(profile, '.dsh-sync', 'backups')), /ENOENT/, 'no local backup folder is created');
   const listed = backups();
   assert.equal(listed.length, 1);
   assert.equal(listed[0].id, synced.backup);
   assert.equal(listed[0].files.length, 1, 'the temp profile has no package files, only the plugin list');
-  const plugins = JSON.parse(await readFile(join(profile, '.dsh-sync', 'backups', 'plugins', synced.backup, 'plugins.json'), 'utf8'));
-  assert.deepEqual(plugins.entries.map(entry => entry.name), ['local-plugin']);
   assert.deepEqual(remote.map(entry => entry.name), ['local-plugin'], 'the manifest is still published');
 });
 
-test('download direction keeps a local snapshot without uploading one', async () => {
+test('download direction never writes remote or local backups', async () => {
   const {op, save, profile, backups} = await fixture();
   await save();
   await op({action: 'direction', direction: 'download'});
   const synced = await op({action: 'sync'});
-  assert.equal((await readdir(join(profile, '.dsh-sync', 'backups'))).length, 1);
+  await assert.rejects(readdir(join(profile, '.dsh-sync', 'backups')), /ENOENT/);
   assert.equal(backups().length, 0, 'a download-only target never writes backups');
-  assert.equal(synced.backup.length, 15);
+  assert.equal(synced.backup, undefined);
 });
 
 test('a failed backup upload blocks the sync instead of publishing first', async () => {
@@ -364,27 +360,29 @@ test('a failed backup upload blocks the sync instead of publishing first', async
   assert.deepEqual(remote, [], 'the manifest is untouched when the backup cannot be written');
 });
 
-test('retention zero keeps snapshots local and never uploads them', async () => {
-  const {op, save, profile, backups} = await fixture();
+test('retention zero disables backups completely', async () => {
+  const {op, save, profile, backups} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}]});
   await save({retention: 0});
   await op({action: 'sync'});
-  assert.equal((await readdir(join(profile, '.dsh-sync', 'backups'))).length, 1);
+  await assert.rejects(readdir(join(profile, '.dsh-sync', 'backups')), /ENOENT/);
   assert.equal(backups().length, 0);
+  await assert.rejects(op({action: 'backup_create', category: 'plugins'}), /retention is 0/);
 });
 
-test('backups lists remote snapshots and local staging copies', async () => {
+test('backups lists remote snapshots and reports remote errors cleanly', async () => {
   const {op, save, failBackups} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}]});
   await save();
   await op({action: 'sync'});
   const listed = await op({action: 'backups'});
   assert.equal(listed.snapshots.length, 1);
-  assert.equal(listed.local.length, 1);
+  assert.equal(listed.items.length, 1);
+  assert.equal(listed.items[0].location, 'remote');
   assert.equal(listed.retention, 10);
   assert.equal(listed.error, undefined);
   failBackups('WebDAV backup GET failed (HTTP 503)');
   const offline = await op({action: 'backups'});
   assert.equal(offline.snapshots.length, 0);
-  assert.equal(offline.local.length, 1, 'local copies are still listed');
+  assert.equal(offline.items.length, 0);
   assert.equal(offline.error, 'WebDAV backup GET failed (HTTP 503)');
 });
 
@@ -406,15 +404,13 @@ test('restore reinstalls the recorded plugins, enables rows and never uninstalls
   assert.deepEqual(Object.keys(restored.overview.lastRestore), ['at', 'id']);
 });
 
-test('restore falls back to the local copy when the remote one is gone', async () => {
+test('restore reports an error when the remote backup is gone', async () => {
   const {op, save, backups, dropRemoteBackups} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}]});
   await save();
   await op({action: 'sync'});
   const id = backups()[0].id;
   dropRemoteBackups();
-  const restored = await op({action: 'restore', id});
-  assert.deepEqual(restored.outcomes, [], 'the configuration already matches');
-  assert.equal(restored.id, id);
+  await assert.rejects(op({action: 'restore', id}), /not on the remote side/);
 });
 
 test('restore rejects an unknown or malformed backup id', async () => {
@@ -448,6 +444,5 @@ test('backup_create and backup_delete manage remote and local snapshots with siz
   assert.ok(listed.items[0].totalBytes > 0);
   const deleted = await op({action: 'backup_delete', category: 'plugins', ids: [created1.id, created2.id]});
   assert.equal(deleted.removed.length, 2);
-  assert.equal(deleted.localRemoved.length, 2);
   assert.equal(deleted.items.length, 0);
 });

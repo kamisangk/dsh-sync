@@ -37,7 +37,7 @@ window.__ModuleLoader__.load({
       meta_plugins: '{local} plugins here · {remote} on the remote',
       meta_items: '{local} items here · {remote} on the remote',
       item_col: 'Item',
-      confirm_restore_module: 'Restore {category} items from backup {id}? Current local state is backed up first.',
+      confirm_restore_module: 'Restore {category} items from remote backup {id}? Current state will be backed up remotely first.',
       last_attempt: 'Last sync {time}',
       last_attempt_failed: 'Last attempt failed: {error}',
       never_synced: 'Not synced yet',
@@ -55,7 +55,7 @@ window.__ModuleLoader__.load({
       modules_header: 'Sync modules ({count} enabled)',
       diff_short: 'Diff',
       backup_short: 'Backups',
-      footer_backup_hint: 'Local snapshot runs before every sync; remote backup/<module>/ updates on changes.',
+      footer_backup_hint: 'All backups are stored remotely under backup/<module>/ before changes sync.',
       footer_secret_hint: 'API keys stay in the local credential store and are never synced.',
       direction_saved: 'Direction saved.',
       scope_plugins: 'Plugins',
@@ -153,7 +153,7 @@ window.__ModuleLoader__.load({
       backup_manage: 'Manage Backups',
       backup_now: 'Backup Now',
       backup_created: 'Backup created.',
-      backup_note: 'A local copy is saved before every sync; remote backups are uploaded on changes and keep the newest {retention}.',
+      backup_note: 'All backups are stored remotely under backup/<module>/ and keep the newest {retention}.',
       backup_filename: 'File Name',
       backup_modified: 'Modified',
       backup_size: 'Size',
@@ -165,7 +165,7 @@ window.__ModuleLoader__.load({
       backup_local_only: 'Local only',
       backup_empty: 'No backups yet. Run a sync or create a backup first.',
       backup_remote_failed: 'Remote backups could not be read: {error}',
-      backup_unavailable: 'The remote index is unavailable; local copies can still be restored.',
+      backup_unavailable: 'Remote backups are currently unavailable. Check your connection and refresh.',
       backup_refresh: 'Refresh',
       backup_delete: 'Delete',
       backup_delete_selected: 'Delete Selected ({count})',
@@ -206,7 +206,7 @@ window.__ModuleLoader__.load({
       meta_plugins: '本机 {local} 个 · 远端 {remote} 个',
       meta_items: '本机 {local} 项 · 远端 {remote} 项',
       item_col: '配置项',
-      confirm_restore_module: '确定恢复备份 {id} 里的 {category} 配置吗？恢复前会自动备份当前本机状态。',
+      confirm_restore_module: '确定从远端备份 {id} 恢复 {category} 配置吗？恢复前会自动备份当前配置到远端。',
       last_attempt: '上次同步 {time}',
       last_attempt_failed: '上次失败：{error}',
       never_synced: '还没有同步过',
@@ -224,7 +224,7 @@ window.__ModuleLoader__.load({
       modules_header: '同步模块（{count} 项已启用）',
       diff_short: '差异',
       backup_short: '备份',
-      footer_backup_hint: '每次同步前自动在本机留档，存在实际变更时上传至远端 backup/<模块>/ 目录',
+      footer_backup_hint: '所有备份统一存放在远端 backup/<模块>/ 目录，有实际变更时自动上传留档',
       footer_secret_hint: 'API 密钥保留在本地凭据库，不参与同步',
       direction_saved: '方向已保存。',
       scope_plugins: '插件',
@@ -322,7 +322,7 @@ window.__ModuleLoader__.load({
       backup_manage: '备份管理',
       backup_now: '立即备份',
       backup_created: '备份已创建。',
-      backup_note: '每次同步前都会先在本机备份，有实际变更时上传远端并保留最新 {retention} 份。',
+      backup_note: '所有备份均存放在远端 backup/<模块>/ 目录中，有变更同步前自动上传并保留最新 {retention} 份。',
       backup_filename: '文件名',
       backup_modified: '修改时间',
       backup_size: '大小',
@@ -334,7 +334,7 @@ window.__ModuleLoader__.load({
       backup_local_only: '仅本机',
       backup_empty: '还没有备份，运行一次同步或点击「立即备份」即可创建。',
       backup_remote_failed: '读取远端备份失败：{error}',
-      backup_unavailable: '远端索引不可用，本机副本仍可还原。',
+      backup_unavailable: '暂时无法读取远端备份，请检查连接后刷新。',
       backup_refresh: '刷新',
       backup_delete: '删除',
       backup_delete_selected: '删除选中 ({count})',
@@ -733,7 +733,7 @@ window.__ModuleLoader__.load({
           : t('confirm_delete_selected').replace('{count}', String(ids.length));
         if (!window.confirm(promptText)) return;
         void run('backup_delete', async signal => {
-          const result = await request('backup_delete', {category: backupCategory, ids, deleteLocal: true}, signal);
+          const result = await request('backup_delete', {category: backupCategory, ids}, signal);
           if (result?.items) {
             setBackups(result);
             setSelectedBackups(new Set());
@@ -1302,7 +1302,7 @@ window.__ModuleLoader__.load({
           })),
           h('td', null, h('div', {className: 'kds-cell-name'},
             h('span', {className: 'kds-filename', title: item.name}, item.name),
-            item.location === 'local' && badge('idle', 'backup_local_only'))),
+            false)),
           h('td', {className: 'kds-nowrap'}, formatDateTime(item.createdAt, item.id)),
           h('td', {className: 'kds-nowrap'}, formatBytes(item.totalBytes)),
           h('td', null, h('div', {className: 'kds-row'},

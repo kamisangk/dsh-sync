@@ -111,7 +111,6 @@ render({0: 'sync', 1: settings, 2: draft, 8: {category: 'plugins', items: [
 ], snapshots: [], local: ['20260101-000001']}, 9: '', 12: null, 13: true, 14: 'plugins', 15: new Set(['20260101-000000'])});
 if (!calls.some(node => node.type === 'button' && node.props.children[0] === 'restore')) throw new Error('the backup modal rendered no restore action');
 if (!calls.some(node => node.type === 'button' && node.props.children[0] === 'backup_delete')) throw new Error('the backup modal rendered no delete action');
-if (!calls.some(node => node.type === 'span' && node.props.children[0] === 'backup_local_only')) throw new Error('a local-only backup was not marked as such');
 flush('backup data management modal');
 
 render({0: 'sync', 1: {...settings, webdavAutoApply: true}, 2: draft, 9: ''});
