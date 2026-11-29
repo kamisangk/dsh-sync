@@ -771,9 +771,30 @@ window.__ModuleLoader__.load({
         return text ? h('p', {className: 'kds-feedback', role: 'status', 'data-tone': message ? 'ok' : undefined}, text) : null;
       }
 
+      const lastSilentAt = useRef(0);
+      const silentState = useRef({dirty: false, configured: false, backupModalOpen: false, backupCategory: 'plugins'});
+      silentState.current = {dirty, configured, backupModalOpen, backupCategory};
+
       useEffect(() => {
         void load();
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          const now = Date.now();
+          if (active.current || silentState.current.dirty || now - lastSilentAt.current < 3000) return;
+          lastSilentAt.current = now;
+          void request('status', {}).then(value => {
+            if (active.current || silentState.current.dirty) return;
+            applySettings(value);
+            if (silentState.current.backupModalOpen && configuredOf(value)) {
+              void refreshBackups(undefined, silentState.current.backupCategory);
+            }
+          }).catch(() => {});
+        };
+        if (typeof window !== 'undefined') window.addEventListener('focus', onVisible);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
         return () => {
+          if (typeof window !== 'undefined') window.removeEventListener('focus', onVisible);
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
           active.current?.abort();
           active.current = null;
         };
@@ -1554,10 +1575,9 @@ window.__ModuleLoader__.load({
             h('span', {className: `kds-dot ${configured ? 'kds-dot-ok' : ''}`, 'aria-hidden': true}),
             h('span', {className: 'kds-endpoint'}, configured ? `${t(saved.transport === 'git' ? 'transport_git' : 'transport_webdav')} · ${targetLabel(saved)}` : t('connection_missing')),
             configured && h('span', {className: 'kds-pill'}, `${t('retention')} ${saved?.retention ?? 10}`)),
-          configured && h('div', {className: 'kds-row'},
-            button('refresh', load, !!busy || dirty, {className: 'kds-ghost'}),
-            page === 'sync' && button('backup_manage', () => openBackupModal('plugins'), blocked),
-            page === 'sync' && button('sync_all', syncAll, blocked, {className: 'kds-primary'}))),
+          configured && page === 'sync' && h('div', {className: 'kds-row'},
+            button('backup_manage', () => openBackupModal('plugins'), blocked),
+            button('sync_all', syncAll, blocked, {className: 'kds-primary'}))),
         page === 'sync' ? syncPage() : connectionPage(),
         backupModal());
     }
