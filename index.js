@@ -19,8 +19,35 @@ const GIT_KEY = 'kamisangk-dsh-sync/git';
 const TARGET_KEY = 'kamisangk-dsh-sync/transport';
 const AUTO_KEY = 'kamisangk-dsh-sync/automation';
 const GIT_DEFAULTS = {repo: '', branch: 'main', auth: 'ssh', token: '', gitUsername: 'x-access-token', authorName: 'DSH Sync', authorEmail: 'dsh-sync@localhost', retention: 10, autoApply: false};
-const AUTO_DEFAULTS = {syncEnabled: true, backupEnabled: true, syncIntervalMinutes: 0, backupIntervalMinutes: 0};
+const AUTO_DEFAULTS = {
+  syncEnabled: true,
+  backupEnabled: true,
+  syncMode: 'off',
+  syncIntervalMinutes: 0,
+  syncTime: '00:00',
+  backupMode: 'off',
+  backupIntervalMinutes: 0,
+  backupTime: '00:00',
+  backupWeekday: 0,
+};
 const MAX_INTERVAL_MINUTES = 10080;
+const TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const SYNC_MODES = ['off', 'interval', 'daily'];
+const BACKUP_MODES = ['off', 'interval', 'daily', 'weekly'];
+
+export function nextClockDelayMs(now, timeStr = '00:00', weekday = null) {
+  const [hh, mm] = (TIME_RE.test(timeStr) ? timeStr : '00:00').split(':').map(Number);
+  const target = new Date(now.getTime());
+  target.setHours(hh, mm, 0, 0);
+  if (weekday !== null && weekday !== undefined) {
+    const diff = (weekday - target.getDay() + 7) % 7;
+    target.setDate(target.getDate() + diff);
+    if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 7);
+  } else if (target.getTime() <= now.getTime()) {
+    target.setDate(target.getDate() + 1);
+  }
+  return Math.max(1_000, target.getTime() - now.getTime());
+}
 const DIRECTIONS = ['both', 'upload', 'download'];
 
 /** The address and folder fields are what the user configures; the URL is their join. */
@@ -92,12 +119,23 @@ export function syncService(manager, credentials, connect = createDav, connectGi
     const id = nextSnapshotId(avoidId);
     return {data, id, files: data.files, entry: describeSnapshot(id, data.files, new Date().toISOString(), cat)};
   };
-  const normalizeAutomation = raw => ({
-    syncEnabled: raw?.syncEnabled !== false,
-    backupEnabled: raw?.backupEnabled !== false,
-    syncIntervalMinutes: Number.isInteger(raw?.syncIntervalMinutes) && raw.syncIntervalMinutes >= 0 && raw.syncIntervalMinutes <= MAX_INTERVAL_MINUTES ? raw.syncIntervalMinutes : 0,
-    backupIntervalMinutes: Number.isInteger(raw?.backupIntervalMinutes) && raw.backupIntervalMinutes >= 0 && raw.backupIntervalMinutes <= MAX_INTERVAL_MINUTES ? raw.backupIntervalMinutes : 0,
-  });
+  const normalizeAutomation = raw => {
+    const syncIntervalMinutes = Number.isInteger(raw?.syncIntervalMinutes) && raw.syncIntervalMinutes >= 0 && raw.syncIntervalMinutes <= MAX_INTERVAL_MINUTES ? raw.syncIntervalMinutes : 0;
+    const backupIntervalMinutes = Number.isInteger(raw?.backupIntervalMinutes) && raw.backupIntervalMinutes >= 0 && raw.backupIntervalMinutes <= MAX_INTERVAL_MINUTES ? raw.backupIntervalMinutes : 0;
+    const syncMode = SYNC_MODES.includes(raw?.syncMode) ? raw.syncMode : (syncIntervalMinutes > 0 ? 'interval' : 'off');
+    const backupMode = BACKUP_MODES.includes(raw?.backupMode) ? raw.backupMode : (backupIntervalMinutes > 0 ? 'interval' : 'off');
+    return {
+      syncEnabled: raw?.syncEnabled !== false,
+      backupEnabled: raw?.backupEnabled !== false,
+      syncMode,
+      syncIntervalMinutes,
+      syncTime: typeof raw?.syncTime === 'string' && TIME_RE.test(raw.syncTime) ? raw.syncTime : '00:00',
+      backupMode,
+      backupIntervalMinutes,
+      backupTime: typeof raw?.backupTime === 'string' && TIME_RE.test(raw.backupTime) ? raw.backupTime : '00:00',
+      backupWeekday: Number.isInteger(raw?.backupWeekday) && raw.backupWeekday >= 0 && raw.backupWeekday <= 6 ? raw.backupWeekday : 0,
+    };
+  };
   const readSettings = async () => {
     const [webdav, git, target, auto] = await Promise.all([KEY, GIT_KEY, TARGET_KEY, AUTO_KEY].map(key => credentials.readRecord(key)));
     const saved = webdav?.payload ?? {};
@@ -270,27 +308,77 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           if (typeof input.backupEnabled !== 'boolean') throw new RequestError('Invalid backupEnabled setting.');
           nextAuto.backupEnabled = input.backupEnabled;
         }
+        if (input.syncMode !== undefined) {
+          if (!SYNC_MODES.includes(input.syncMode)) throw new RequestError('Invalid syncMode setting.');
+          nextAuto.syncMode = input.syncMode;
+        }
         if (input.syncIntervalMinutes !== undefined) {
           if (!Number.isInteger(input.syncIntervalMinutes) || input.syncIntervalMinutes < 0 || input.syncIntervalMinutes > MAX_INTERVAL_MINUTES) {
             throw new RequestError('Invalid sync interval.');
           }
           nextAuto.syncIntervalMinutes = input.syncIntervalMinutes;
+          if (input.syncMode === undefined) nextAuto.syncMode = input.syncIntervalMinutes > 0 ? 'interval' : 'off';
+        }
+        if (input.syncTime !== undefined) {
+          if (typeof input.syncTime !== 'string' || !TIME_RE.test(input.syncTime)) throw new RequestError('Invalid syncTime setting.');
+          nextAuto.syncTime = input.syncTime;
+        }
+        if (input.backupMode !== undefined) {
+          if (!BACKUP_MODES.includes(input.backupMode)) throw new RequestError('Invalid backupMode setting.');
+          nextAuto.backupMode = input.backupMode;
         }
         if (input.backupIntervalMinutes !== undefined) {
           if (!Number.isInteger(input.backupIntervalMinutes) || input.backupIntervalMinutes < 0 || input.backupIntervalMinutes > MAX_INTERVAL_MINUTES) {
             throw new RequestError('Invalid backup interval.');
           }
           nextAuto.backupIntervalMinutes = input.backupIntervalMinutes;
+          if (input.backupMode === undefined) nextAuto.backupMode = input.backupIntervalMinutes > 0 ? 'interval' : 'off';
+        }
+        if (input.backupTime !== undefined) {
+          if (typeof input.backupTime !== 'string' || !TIME_RE.test(input.backupTime)) throw new RequestError('Invalid backupTime setting.');
+          nextAuto.backupTime = input.backupTime;
+        }
+        if (input.backupWeekday !== undefined) {
+          if (!Number.isInteger(input.backupWeekday) || input.backupWeekday < 0 || input.backupWeekday > 6) throw new RequestError('Invalid backupWeekday setting.');
+          nextAuto.backupWeekday = input.backupWeekday;
+        }
+        let nextRetention = settings.retention;
+        let nextAutoApply = settings.autoApply;
+        let nextGit = settings.git;
+        if (input.retention !== undefined) {
+          if (!Number.isInteger(input.retention) || input.retention < 0 || input.retention > 50) throw new RequestError('Invalid retention setting.');
+          nextRetention = input.retention;
+        }
+        if (input.autoApply !== undefined) {
+          if (typeof input.autoApply !== 'boolean') throw new RequestError('Invalid autoApply setting.');
+          nextAutoApply = input.autoApply;
+        }
+        if (input.retention !== undefined || input.autoApply !== undefined) {
+          if (settings.transport === 'git') {
+            nextGit = {
+              ...settings.git,
+              ...(input.retention !== undefined ? {retention: nextRetention} : {}),
+              ...(input.autoApply !== undefined ? {autoApply: nextAutoApply} : {}),
+            };
+            await credentials.modifyRecord(GIT_KEY, () => ({kind: 'grant', payload: nextGit}));
+          } else {
+            const updatedDav = {
+              url: settings.url, address: settings.address, dir: settings.dir,
+              username: settings.username, password: settings.password,
+              retention: nextRetention, autoApply: nextAutoApply,
+            };
+            await credentials.modifyRecord(KEY, () => ({kind: 'grant', payload: updatedDav}));
+          }
         }
         await credentials.modifyRecord(AUTO_KEY, () => ({kind: 'grant', payload: nextAuto}));
-        const next = {...settings, automation: nextAuto};
+        const next = {...settings, retention: nextRetention, autoApply: settings.transport === 'webdav' ? nextAutoApply : settings.autoApply, git: nextGit, automation: nextAuto};
         hooks.onSettingsChange?.();
         return publicSettings(next, state);
       }
       if (input.action === 'save') {
         if (input.transport !== undefined && !['webdav', 'git'].includes(input.transport)) throw new RequestError('Invalid transport.');
         if (input.transport === 'git') {
-          if (!input.git || typeof input.git !== 'object' || typeof input.autoApply !== 'boolean') throw new RequestError('Invalid Git settings.');
+          if (!input.git || typeof input.git !== 'object' || (input.autoApply !== undefined && typeof input.autoApply !== 'boolean')) throw new RequestError('Invalid Git settings.');
           const updated = {...GIT_DEFAULTS};
           for (const field of ['repo', 'branch', 'auth', 'gitUsername', 'authorName', 'authorEmail']) {
             const value = input.git[field] ?? GIT_DEFAULTS[field];
@@ -304,7 +392,8 @@ export function syncService(manager, credentials, connect = createDav, connectGi
             throw new RequestError('Invalid Git settings.');
           }
           updated.retention = input.retention !== undefined ? input.retention : settings.git.retention;
-          updated.autoApply = input.autoApply && same && settings.transport === 'git';
+          const nextGitAutoApply = input.autoApply !== undefined ? input.autoApply : settings.git.autoApply;
+          updated.autoApply = nextGitAutoApply && same && settings.transport === 'git';
           try { connectGit(updated); } catch (error) { throw new RequestError(error.message); }
           await credentials.modifyRecord(GIT_KEY, () => ({kind: 'grant', payload: updated}));
           await credentials.modifyRecord(TARGET_KEY, () => ({kind: 'grant', payload: {transport: 'git'}}));
@@ -320,10 +409,12 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         const parts = fromParts
           ? {address: typeof address === 'string' ? address : '', dir: typeof dir === 'string' ? dir : ''}
           : splitWebdavUrl(suppliedUrl);
+        const resolvedRetention = retention !== undefined ? retention : settings.retention;
+        const resolvedAutoApply = autoApply !== undefined ? autoApply : settings.autoApply;
         if (parts.address.length > 2048 || parts.dir.length > 2048 ||
             typeof username !== 'string' || username.length > 256 ||
             (password !== undefined && (typeof password !== 'string' || password.length > 2048)) ||
-            !Number.isInteger(retention) || retention < 0 || retention > 50 || typeof autoApply !== 'boolean') {
+            !Number.isInteger(resolvedRetention) || resolvedRetention < 0 || resolvedRetention > 50 || typeof resolvedAutoApply !== 'boolean') {
           throw new RequestError('Invalid WebDAV settings.');
         }
         const cleanAddress = parts.address.trim().replace(/\/+$/, '');
@@ -341,8 +432,8 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         const nextUrl = sameAddress ? settings.url
           : suppliedUrl && composeWebdavUrl(suppliedParts.address, suppliedParts.dir) === cleanUrl ? suppliedUrl : cleanUrl;
         const updated = {url: nextUrl, address: cleanAddress, dir: cleanDir, username: cleanUsername,
-          password: password || (sameConnection ? settings.password : ''), retention,
-          autoApply: autoApply && sameConnection && settings.transport === 'webdav'};
+          password: password || (sameConnection ? settings.password : ''), retention: resolvedRetention,
+          autoApply: resolvedAutoApply && sameConnection && settings.transport === 'webdav'};
         try { connect(updated) } catch (error) { throw new RequestError(error instanceof Error ? error.message : 'Invalid WebDAV settings.') }
         await credentials.modifyRecord(KEY, () => ({kind: 'grant', payload: updated}));
         await credentials.modifyRecord(TARGET_KEY, () => ({kind: 'grant', payload: {transport: 'webdav'}}));
@@ -757,16 +848,18 @@ async function readInput(req) {
   return parsed;
 }
 
-export function createScheduler(operation, {unitMs = 60_000, onError} = {}) {
+export function createScheduler(operation, {unitMs = 60_000, now = () => new Date(), onError} = {}) {
   let syncTimer = null;
+  let syncIsTimeout = false;
   let backupTimer = null;
+  let backupIsTimeout = false;
   let stopped = false;
   let runningSync = false;
   let runningBackup = false;
 
   const clear = () => {
-    if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
-    if (backupTimer) { clearInterval(backupTimer); backupTimer = null; }
+    if (syncTimer) { (syncIsTimeout ? clearTimeout : clearInterval)(syncTimer); syncTimer = null; syncIsTimeout = false; }
+    if (backupTimer) { (backupIsTimeout ? clearTimeout : clearInterval)(backupTimer); backupTimer = null; backupIsTimeout = false; }
   };
 
   const runScheduledSync = async () => {
@@ -816,13 +909,44 @@ export function createScheduler(operation, {unitMs = 60_000, onError} = {}) {
     const configured = current.transport === 'git' ? !!current.git?.repo : !!current.url;
     if (!configured) return;
     const auto = current.automation ?? AUTO_DEFAULTS;
-    if (auto.syncEnabled && auto.syncIntervalMinutes > 0) {
-      syncTimer = setInterval(() => { void runScheduledSync(); }, auto.syncIntervalMinutes * unitMs);
+    const armClockSync = () => {
+      if (stopped) return;
+      const delay = nextClockDelayMs(now(), auto.syncTime, null);
+      syncIsTimeout = true;
+      syncTimer = setTimeout(() => {
+        void runScheduledSync().finally(() => { if (!stopped) armClockSync(); });
+      }, delay);
       syncTimer.unref?.();
-    }
-    if (auto.backupEnabled && auto.backupIntervalMinutes > 0 && current.retention > 0) {
-      backupTimer = setInterval(() => { void runScheduledBackup(); }, auto.backupIntervalMinutes * unitMs);
+    };
+    const armClockBackup = () => {
+      if (stopped) return;
+      const weekday = auto.backupMode === 'weekly' ? auto.backupWeekday : null;
+      const delay = nextClockDelayMs(now(), auto.backupTime, weekday);
+      backupIsTimeout = true;
+      backupTimer = setTimeout(() => {
+        void runScheduledBackup().finally(() => { if (!stopped) armClockBackup(); });
+      }, delay);
       backupTimer.unref?.();
+    };
+    const syncMode = auto.syncMode ?? (auto.syncIntervalMinutes > 0 ? 'interval' : 'off');
+    const backupMode = auto.backupMode ?? (auto.backupIntervalMinutes > 0 ? 'interval' : 'off');
+    if (auto.syncEnabled) {
+      if (syncMode === 'interval' && auto.syncIntervalMinutes > 0) {
+        syncIsTimeout = false;
+        syncTimer = setInterval(() => { void runScheduledSync(); }, auto.syncIntervalMinutes * unitMs);
+        syncTimer.unref?.();
+      } else if (syncMode === 'daily') {
+        armClockSync();
+      }
+    }
+    if (auto.backupEnabled && current.retention > 0) {
+      if (backupMode === 'interval' && auto.backupIntervalMinutes > 0) {
+        backupIsTimeout = false;
+        backupTimer = setInterval(() => { void runScheduledBackup(); }, auto.backupIntervalMinutes * unitMs);
+        backupTimer.unref?.();
+      } else if (backupMode === 'daily' || backupMode === 'weekly') {
+        armClockBackup();
+      }
     }
   };
 

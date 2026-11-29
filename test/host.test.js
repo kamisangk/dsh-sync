@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { composeWebdavUrl, createScheduler, splitWebdavUrl, syncService } from '../index.js';
+import { composeWebdavUrl, createScheduler, nextClockDelayMs, splitWebdavUrl, syncService } from '../index.js';
 import { DavError } from '../lib/core.js';
 
 async function fixture({ bundles = [], plugins = [], remote = [{name:'remote-plugin', version:'1.2.0', spec:'remote-plugin@1.2.0', enabled:false}], rowOverride = false } = {}) {
@@ -501,4 +501,40 @@ test('createScheduler executes periodic sync and backup ticks and stops cleanly'
   assert.equal(calls.length, countAtStop, 'no more ticks after stop()');
   assert.ok(calls.some(c => c.action === 'sync'), 'scheduled sync fired');
   assert.ok(calls.some(c => c.action === 'backup_create' && c.category === 'plugins'), 'scheduled backup fired');
+});
+
+test('nextClockDelayMs anchors daily and weekly schedules to local clock times', () => {
+  // 2026-11-29 is a Sunday (day 0)
+  const morning = new Date(2026, 10, 29, 2, 0, 0, 0);
+  assert.equal(nextClockDelayMs(morning, '03:00'), 60 * 60_000, 'daily 03:00 from 02:00 is 1h away');
+  const after = new Date(2026, 10, 29, 4, 0, 0, 0);
+  assert.equal(nextClockDelayMs(after, '03:00'), 23 * 60 * 60_000, 'daily 03:00 from 04:00 rolls to tomorrow');
+  // Weekly Monday (1) at 03:00 from Sunday 02:00 -> 25h away
+  assert.equal(nextClockDelayMs(morning, '03:00', 1), 25 * 60 * 60_000);
+  // Weekly Sunday (0) at 03:00 from Sunday 04:00 -> 7d - 1h away
+  assert.equal(nextClockDelayMs(after, '03:00', 0), (7 * 24 - 1) * 60 * 60_000);
+});
+
+test('automation updates retention, autoApply, and clock schedule fields directly', async () => {
+  const {op, save} = await fixture();
+  await save({retention: 0, autoApply: false});
+  const res = await op({
+    action: 'automation',
+    syncEnabled: true,
+    autoApply: true,
+    syncMode: 'daily',
+    syncTime: '03:30',
+    backupEnabled: true,
+    retention: 12,
+    backupMode: 'weekly',
+    backupWeekday: 0,
+    backupTime: '04:00',
+  });
+  assert.equal(res.autoApply, true);
+  assert.equal(res.retention, 12);
+  assert.equal(res.automation.syncMode, 'daily');
+  assert.equal(res.automation.syncTime, '03:30');
+  assert.equal(res.automation.backupMode, 'weekly');
+  assert.equal(res.automation.backupWeekday, 0);
+  assert.equal(res.automation.backupTime, '04:00');
 });
