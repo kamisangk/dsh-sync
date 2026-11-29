@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { composeWebdavUrl, splitWebdavUrl, syncService } from '../index.js';
+import { composeWebdavUrl, createScheduler, splitWebdavUrl, syncService } from '../index.js';
 import { DavError } from '../lib/core.js';
 
 async function fixture({ bundles = [], plugins = [], remote = [{name:'remote-plugin', version:'1.2.0', spec:'remote-plugin@1.2.0', enabled:false}], rowOverride = false } = {}) {
@@ -445,4 +445,60 @@ test('backup_create and backup_delete manage remote and local snapshots with siz
   const deleted = await op({action: 'backup_delete', category: 'plugins', ids: [created1.id, created2.id]});
   assert.equal(deleted.removed.length, 2);
   assert.equal(deleted.items.length, 0);
+});
+
+test('automation toggles syncEnabled and backupEnabled and enforces them', async () => {
+  const {op, save, backups, remote} = await fixture({
+    bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}],
+    remote: [],
+  });
+  await save({retention: 5});
+
+  // Disable sync -> sync is rejected
+  const offSync = await op({action: 'automation', syncEnabled: false});
+  assert.equal(offSync.automation.syncEnabled, false);
+  assert.equal(offSync.automation.backupEnabled, true);
+  await assert.rejects(op({action: 'sync'}), /Sync is currently disabled/);
+
+  // Re-enable sync, disable backup -> sync publishes without creating remote backups, and backup_create is rejected
+  const offBackup = await op({action: 'automation', syncEnabled: true, backupEnabled: false, syncIntervalMinutes: 30, backupIntervalMinutes: 60});
+  assert.equal(offBackup.automation.syncEnabled, true);
+  assert.equal(offBackup.automation.backupEnabled, false);
+  assert.equal(offBackup.automation.syncIntervalMinutes, 30);
+  assert.equal(offBackup.automation.backupIntervalMinutes, 60);
+  await op({action: 'sync'});
+  assert.deepEqual(remote.map(e => e.name), ['local-plugin']);
+  assert.equal(backups().length, 0, 'no remote backup uploaded while backupEnabled is false');
+  await assert.rejects(op({action: 'backup_create', category: 'plugins'}), /Backups are currently disabled/);
+
+  // Re-enable backup -> backup_create succeeds
+  await op({action: 'automation', backupEnabled: true});
+  const created = await op({action: 'backup_create', category: 'plugins'});
+  assert.equal(created.uploaded, true);
+  assert.equal(backups().length, 1);
+});
+
+test('createScheduler executes periodic sync and backup ticks and stops cleanly', async () => {
+  const calls = [];
+  const fakeOp = async req => {
+    calls.push(req);
+    if (req.action === 'status') {
+      return {
+        transport: 'webdav',
+        url: 'https://dav.example/sync',
+        retention: 5,
+        automation: {syncEnabled: true, backupEnabled: true, syncIntervalMinutes: 1, backupIntervalMinutes: 1},
+      };
+    }
+    return {ok: true};
+  };
+  const scheduler = createScheduler(fakeOp, {unitMs: 30});
+  await scheduler.refresh();
+  await new Promise(r => setTimeout(r, 85));
+  scheduler.stop();
+  const countAtStop = calls.length;
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(calls.length, countAtStop, 'no more ticks after stop()');
+  assert.ok(calls.some(c => c.action === 'sync'), 'scheduled sync fired');
+  assert.ok(calls.some(c => c.action === 'backup_create' && c.category === 'plugins'), 'scheduled backup fired');
 });

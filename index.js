@@ -17,7 +17,10 @@ class RequestError extends Error {}
 
 const GIT_KEY = 'kamisangk-dsh-sync/git';
 const TARGET_KEY = 'kamisangk-dsh-sync/transport';
+const AUTO_KEY = 'kamisangk-dsh-sync/automation';
 const GIT_DEFAULTS = {repo: '', branch: 'main', auth: 'ssh', token: '', gitUsername: 'x-access-token', authorName: 'DSH Sync', authorEmail: 'dsh-sync@localhost', retention: 10, autoApply: false};
+const AUTO_DEFAULTS = {syncEnabled: true, backupEnabled: true, syncIntervalMinutes: 0, backupIntervalMinutes: 0};
+const MAX_INTERVAL_MINUTES = 10080;
 const DIRECTIONS = ['both', 'upload', 'download'];
 
 /** The address and folder fields are what the user configures; the URL is their join. */
@@ -57,7 +60,7 @@ function publicSettings(settings, state) {
     direction: state.direction ?? 'both', overview: state.overview, modules};
 }
 
-export function syncService(manager, credentials, connect = createDav, connectGit = createGit, paths = {}) {
+export function syncService(manager, credentials, connect = createDav, connectGit = createGit, paths = {}, hooks = {}) {
   let plan;
   let busy = false;
   // Tests hand over an isolated profile directory; the Host always leaves `paths` empty.
@@ -89,8 +92,14 @@ export function syncService(manager, credentials, connect = createDav, connectGi
     const id = nextSnapshotId(avoidId);
     return {data, id, files: data.files, entry: describeSnapshot(id, data.files, new Date().toISOString(), cat)};
   };
+  const normalizeAutomation = raw => ({
+    syncEnabled: raw?.syncEnabled !== false,
+    backupEnabled: raw?.backupEnabled !== false,
+    syncIntervalMinutes: Number.isInteger(raw?.syncIntervalMinutes) && raw.syncIntervalMinutes >= 0 && raw.syncIntervalMinutes <= MAX_INTERVAL_MINUTES ? raw.syncIntervalMinutes : 0,
+    backupIntervalMinutes: Number.isInteger(raw?.backupIntervalMinutes) && raw.backupIntervalMinutes >= 0 && raw.backupIntervalMinutes <= MAX_INTERVAL_MINUTES ? raw.backupIntervalMinutes : 0,
+  });
   const readSettings = async () => {
-    const [webdav, git, target] = await Promise.all([KEY, GIT_KEY, TARGET_KEY].map(key => credentials.readRecord(key)));
+    const [webdav, git, target, auto] = await Promise.all([KEY, GIT_KEY, TARGET_KEY, AUTO_KEY].map(key => credentials.readRecord(key)));
     const saved = webdav?.payload ?? {};
     const gitSaved = git?.payload ?? {};
     const transport = target?.payload?.transport === 'git' ? 'git' : 'webdav';
@@ -105,6 +114,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       ...DEFAULTS, ...saved, address, dir, url,
       retention: transport === 'git' ? gitRetention : webdavRetention,
       git: {...GIT_DEFAULTS, ...gitSaved, retention: gitRetention},
+      automation: normalizeAutomation(auto?.payload),
       transport,
     };
   };
@@ -249,6 +259,34 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         await saveState(state.baseline, state.overview, input.direction);
         return publicSettings(settings, {...state, direction: input.direction});
       }
+      if (input.action === 'automation') {
+        const cur = settings.automation ?? AUTO_DEFAULTS;
+        const nextAuto = {...cur};
+        if (input.syncEnabled !== undefined) {
+          if (typeof input.syncEnabled !== 'boolean') throw new RequestError('Invalid syncEnabled setting.');
+          nextAuto.syncEnabled = input.syncEnabled;
+        }
+        if (input.backupEnabled !== undefined) {
+          if (typeof input.backupEnabled !== 'boolean') throw new RequestError('Invalid backupEnabled setting.');
+          nextAuto.backupEnabled = input.backupEnabled;
+        }
+        if (input.syncIntervalMinutes !== undefined) {
+          if (!Number.isInteger(input.syncIntervalMinutes) || input.syncIntervalMinutes < 0 || input.syncIntervalMinutes > MAX_INTERVAL_MINUTES) {
+            throw new RequestError('Invalid sync interval.');
+          }
+          nextAuto.syncIntervalMinutes = input.syncIntervalMinutes;
+        }
+        if (input.backupIntervalMinutes !== undefined) {
+          if (!Number.isInteger(input.backupIntervalMinutes) || input.backupIntervalMinutes < 0 || input.backupIntervalMinutes > MAX_INTERVAL_MINUTES) {
+            throw new RequestError('Invalid backup interval.');
+          }
+          nextAuto.backupIntervalMinutes = input.backupIntervalMinutes;
+        }
+        await credentials.modifyRecord(AUTO_KEY, () => ({kind: 'grant', payload: nextAuto}));
+        const next = {...settings, automation: nextAuto};
+        hooks.onSettingsChange?.();
+        return publicSettings(next, state);
+      }
       if (input.action === 'save') {
         if (input.transport !== undefined && !['webdav', 'git'].includes(input.transport)) throw new RequestError('Invalid transport.');
         if (input.transport === 'git') {
@@ -272,6 +310,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           await credentials.modifyRecord(TARGET_KEY, () => ({kind: 'grant', payload: {transport: 'git'}}));
           plan = undefined;
           const next = {...settings, retention: updated.retention, git: updated, transport: 'git'};
+          hooks.onSettingsChange?.();
           return publicSettings(next, await readState(next));
         }
         const {url, address, dir, username, password, retention, autoApply} = input;
@@ -309,11 +348,14 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         await credentials.modifyRecord(TARGET_KEY, () => ({kind: 'grant', payload: {transport: 'webdav'}}));
         plan = undefined;
         const next = {...settings, ...updated, transport: 'webdav'};
+        hooks.onSettingsChange?.();
         return publicSettings(next, await readState(next));
       }
       const isGit = settings.transport === 'git';
       const autoApply = isGit ? settings.git.autoApply : settings.autoApply;
+      const autoCfg = settings.automation ?? AUTO_DEFAULTS;
       if (input.action === 'sync' || input.action === 'apply' || input.action === 'resolve') {
+        if (!autoCfg.syncEnabled) throw new RequestError('Sync is currently disabled. Enable Sync first.');
         reportFailure = error => saveState(state.baseline, {...state.overview, lastAttempt: {
           at: new Date().toISOString(), direction, status: 'failed',
           error: error instanceof RequestError || error instanceof DavError || error instanceof GitError ? error.message : 'Plugin sync failed.',
@@ -349,6 +391,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       }
       if (input.action === 'backup_create') {
         const category = resolveCategory(input.category);
+        if (!autoCfg.backupEnabled) {
+          throw new RequestError('Backups are currently disabled. Enable Remote Backup first.');
+        }
         if (settings.retention <= 0) {
           throw new RequestError('Remote backup retention is 0. Increase retention in Connection settings first.');
         }
@@ -407,7 +452,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           try { desired = parseModuleSnapshotItems(category, files); }
           catch { throw new RequestError(`This backup has no usable ${category} data.`); }
           let safetyId = null;
-          if (settings.retention > 0) {
+          if (autoCfg.backupEnabled && settings.retention > 0) {
             try {
               const safety = await buildModuleSnapshot(category, undefined, id);
               await dav.backupWrite(safety.entry, safety.files, settings.retention, category);
@@ -439,7 +484,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         }
         const here = await local();
         let safetyId = null;
-        if (settings.retention > 0) {
+        if (autoCfg.backupEnabled && settings.retention > 0) {
           try {
             const safety = await buildSnapshot(here.entries, category, id);
             await dav.backupWrite(safety.entry, safety.files, settings.retention, category);
@@ -540,7 +585,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
             const preview = reconcileModule(here.items, currentRemote.items, modState.baseline ?? []);
             const remoteWillChange = JSON.stringify(preview.nextItems) !== JSON.stringify(currentRemote.items);
             const localWillAutoApply = modMayDownload && autoApply && modDirectional(preview.items).some(i => i.kind === 'install');
-            if (settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
+            if (autoCfg.backupEnabled && settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
               try {
                 const backup = await buildModuleSnapshot(activeCategory, here);
                 await dav.backupWrite(backup.entry, backup.files, settings.retention, activeCategory);
@@ -629,7 +674,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           const preview = reconcile(here, currentRemote.entries, state);
           const remoteWillChange = JSON.stringify(preview.nextEntries) !== JSON.stringify(currentRemote.entries);
           const localWillAutoApply = mayDownload && autoApply && directional(preview.items).some(item => item.kind === 'install');
-          if (settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
+          if (autoCfg.backupEnabled && settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
             try {
               const backup = await buildSnapshot(here.entries, CATEGORY);
               await dav.backupWrite(backup.entry, backup.files, settings.retention, CATEGORY);
@@ -712,10 +757,95 @@ async function readInput(req) {
   return parsed;
 }
 
+export function createScheduler(operation, {unitMs = 60_000, onError} = {}) {
+  let syncTimer = null;
+  let backupTimer = null;
+  let stopped = false;
+  let runningSync = false;
+  let runningBackup = false;
+
+  const clear = () => {
+    if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+    if (backupTimer) { clearInterval(backupTimer); backupTimer = null; }
+  };
+
+  const runScheduledSync = async () => {
+    if (stopped || runningSync) return;
+    runningSync = true;
+    try {
+      const current = await operation({action: 'status'});
+      const configured = current.transport === 'git' ? !!current.git?.repo : !!current.url;
+      if (!configured || !current.automation?.syncEnabled) return;
+      for (const cat of [CATEGORY, ...MODULE_CATEGORIES]) {
+        if (stopped) break;
+        try { await operation(cat === CATEGORY ? {action: 'sync'} : {action: 'sync', category: cat}); }
+        catch (err) { onError?.('sync', cat, err); }
+      }
+    } catch (err) {
+      onError?.('sync', 'status', err);
+    } finally {
+      runningSync = false;
+    }
+  };
+
+  const runScheduledBackup = async () => {
+    if (stopped || runningBackup) return;
+    runningBackup = true;
+    try {
+      const current = await operation({action: 'status'});
+      const configured = current.transport === 'git' ? !!current.git?.repo : !!current.url;
+      if (!configured || !current.automation?.backupEnabled || current.retention <= 0) return;
+      for (const cat of [CATEGORY, ...MODULE_CATEGORIES]) {
+        if (stopped) break;
+        try { await operation({action: 'backup_create', category: cat}); }
+        catch (err) { onError?.('backup', cat, err); }
+      }
+    } catch (err) {
+      onError?.('backup', 'status', err);
+    } finally {
+      runningBackup = false;
+    }
+  };
+
+  const refresh = async () => {
+    if (stopped) return;
+    clear();
+    let current;
+    try { current = await operation({action: 'status'}); } catch { return; }
+    if (stopped || !current) return;
+    const configured = current.transport === 'git' ? !!current.git?.repo : !!current.url;
+    if (!configured) return;
+    const auto = current.automation ?? AUTO_DEFAULTS;
+    if (auto.syncEnabled && auto.syncIntervalMinutes > 0) {
+      syncTimer = setInterval(() => { void runScheduledSync(); }, auto.syncIntervalMinutes * unitMs);
+      syncTimer.unref?.();
+    }
+    if (auto.backupEnabled && auto.backupIntervalMinutes > 0 && current.retention > 0) {
+      backupTimer = setInterval(() => { void runScheduledBackup(); }, auto.backupIntervalMinutes * unitMs);
+      backupTimer.unref?.();
+    }
+  };
+
+  const stop = () => {
+    stopped = true;
+    clear();
+  };
+
+  return {refresh, stop, runScheduledSync, runScheduledBackup};
+}
+
 export function apply(ctx) {
   const profile = ctx.get?.('profileContext') ?? ctx.profileContext;
   const paths = profile ? {profileDir: profile.dir, dshHome: profile.home} : {};
-  const operation = syncService(ctx.pluginManager, ctx.credentials, createDav, createGit, paths);
+  let scheduler;
+  const operation = syncService(ctx.pluginManager, ctx.credentials, createDav, createGit, paths, {
+    onSettingsChange: () => { void scheduler?.refresh(); },
+  });
+  scheduler = createScheduler(operation);
+  ctx.effect(() => {
+    void scheduler.refresh();
+    return () => scheduler.stop();
+  });
   ctx.effect(() => ctx.tools.register({
     name: 'dsh_plugin_sync',
     description: 'Synchronize this machine\'s DeepSeek Harness plugin inventory over WebDAV or Git. ' +
@@ -727,7 +857,11 @@ export function apply(ctx) {
     parameters: {
       type: 'object',
       properties: {
-        action: {type: 'string', enum: ['status', 'configure', 'direction', 'test', 'preview', 'sync', 'apply', 'resolve', 'backups', 'backup_create', 'backup_delete', 'restore'], description: 'Operation to run.'},
+        action: {type: 'string', enum: ['status', 'configure', 'automation', 'direction', 'test', 'preview', 'sync', 'apply', 'resolve', 'backups', 'backup_create', 'backup_delete', 'restore'], description: 'Operation to run.'},
+        syncEnabled: {type: 'boolean', description: 'automation: enable or disable sync.'},
+        backupEnabled: {type: 'boolean', description: 'automation: enable or disable remote backups.'},
+        syncIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic sync interval in minutes (0 = manual only).'},
+        backupIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic remote backup interval in minutes (0 = manual only).'},
         direction: {type: 'string', enum: ['upload', 'download', 'both'], description: 'direction: sync rule for the current target.'},
         transport: {type: 'string', enum: ['webdav', 'git'], description: 'configure: transport to activate.'},
         git: {type: 'object', required: ['repo'], additionalProperties: false, properties: {
@@ -767,6 +901,7 @@ export function apply(ctx) {
       if (args.action === 'backups') return operation({action: 'backups', category: args.category});
       if (args.action === 'backup_create') return operation({action: 'backup_create', category: args.category});
       if (args.action === 'backup_delete') return operation({action: 'backup_delete', category: args.category, ids: args.ids, deleteLocal: args.deleteLocal});
+      if (args.action === 'automation') return operation({action: 'automation', syncEnabled: args.syncEnabled, backupEnabled: args.backupEnabled, syncIntervalMinutes: args.syncIntervalMinutes, backupIntervalMinutes: args.backupIntervalMinutes});
       if (args.action === 'restore') return operation({action: 'restore', category: args.category, id: args.id});
       return operation({action: args.action, category: args.category, direction: args.direction});
     },

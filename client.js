@@ -13,13 +13,30 @@ window.__ModuleLoader__.load({
     ];
     // Which view reports the outcome of an action: configuring is a connection
     // matter, syncing is not. Status checks follow whichever view is open.
-    const NOTICE_PAGE = {save: 'connection', test: 'connection', direction: 'sync', preview: 'sync', sync: 'sync', apply: 'sync', resolve: 'sync', restore: 'sync', backup_create: 'sync', backup_delete: 'sync'};
+    const NOTICE_PAGE = {save: 'connection', test: 'connection', automation: 'sync', direction: 'sync', preview: 'sync', sync: 'sync', apply: 'sync', resolve: 'sync', restore: 'sync', backup_create: 'sync', backup_delete: 'sync'};
     const SCOPES = [
       {id: 'plugins', icon: 'P', enabled: true},
       {id: 'settings', icon: 'S', enabled: true},
       {id: 'models', icon: 'M', enabled: true},
       {id: 'mcp', icon: 'C', enabled: true},
       {id: 'skills', icon: 'K', enabled: true},
+    ];
+    const SYNC_INTERVALS = [
+      {value: 0, label: 'interval_off'},
+      {value: 15, label: 'interval_15m'},
+      {value: 30, label: 'interval_30m'},
+      {value: 60, label: 'interval_1h'},
+      {value: 360, label: 'interval_6h'},
+      {value: 720, label: 'interval_12h'},
+      {value: 1440, label: 'interval_24h'},
+    ];
+    const BACKUP_INTERVALS = [
+      {value: 0, label: 'interval_off'},
+      {value: 60, label: 'interval_1h'},
+      {value: 360, label: 'interval_6h'},
+      {value: 720, label: 'interval_12h'},
+      {value: 1440, label: 'interval_24h'},
+      {value: 10080, label: 'interval_7d'},
     ];
 
     const english = {
@@ -52,6 +69,19 @@ window.__ModuleLoader__.load({
       sync_done: 'Sync finished.',
       sync_all: 'Sync All',
       sync_all_done: 'All modules synced.',
+      auto_sync_label: 'Sync',
+      auto_backup_label: 'Remote backup',
+      schedule_sync: 'Sync schedule',
+      schedule_backup: 'Backup schedule',
+      interval_off: 'Manual only',
+      interval_15m: 'Every 15 min',
+      interval_30m: 'Every 30 min',
+      interval_1h: 'Every 1 hour',
+      interval_6h: 'Every 6 hours',
+      interval_12h: 'Every 12 hours',
+      interval_24h: 'Daily',
+      interval_7d: 'Weekly',
+      automation_saved: 'Sync & backup settings saved.',
       modules_header: 'Sync modules ({count} enabled)',
       diff_short: 'Diff',
       backup_short: 'Backups',
@@ -221,6 +251,19 @@ window.__ModuleLoader__.load({
       sync_done: '同步完成。',
       sync_all: '全部同步',
       sync_all_done: '全部模块同步完成。',
+      auto_sync_label: '开启同步',
+      auto_backup_label: '开启备份',
+      schedule_sync: '定时同步',
+      schedule_backup: '定时备份',
+      interval_off: '仅手动',
+      interval_15m: '每 15 分钟',
+      interval_30m: '每 30 分钟',
+      interval_1h: '每 1 小时',
+      interval_6h: '每 6 小时',
+      interval_12h: '每 12 小时',
+      interval_24h: '每天',
+      interval_7d: '每周',
+      automation_saved: '开关与定时设置已保存。',
       modules_header: '同步模块（{count} 项已启用）',
       diff_short: '差异',
       backup_short: '备份',
@@ -374,6 +417,10 @@ window.__ModuleLoader__.load({
       .kds-sync .kds-conn-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 14px;padding:10px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
       .kds-sync .kds-conn-left{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
       .kds-sync .kds-conn-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;margin-inline-start:auto}
+      .kds-sync .kds-auto-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 20px;padding:10px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
+      .kds-sync .kds-auto-group{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px}
+      .kds-sync .kds-toggle{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;color:var(--dsw-alias-label-primary);cursor:pointer;user-select:none}
+      .kds-sync select.kds-interval-select{height:28px;min-height:28px;padding:2px 8px;font-size:12px;border-radius:7px;background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l1);width:auto;min-width:104px}
       .kds-sync .kds-pill{font-size:12px;padding:2px 9px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);white-space:nowrap}
       .kds-sync button{box-sizing:border-box;min-height:32px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;color:inherit;background:var(--dsw-alias-bg-layer-2);font:inherit;font-size:13px;padding:5px 12px;transition:all .15s ease;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
       .kds-sync button:enabled{cursor:pointer}.kds-sync button:enabled:hover{filter:brightness(1.1);border-color:var(--dsw-alias-label-secondary)}
@@ -545,6 +592,12 @@ window.__ModuleLoader__.load({
           authorEmail: git.authorEmail || 'dsh-sync@localhost',
           autoApply: git.autoApply === true,
         },
+        automation: {
+          syncEnabled: value.automation?.syncEnabled !== false,
+          backupEnabled: value.automation?.backupEnabled !== false,
+          syncIntervalMinutes: Number.isInteger(value.automation?.syncIntervalMinutes) ? value.automation.syncIntervalMinutes : 0,
+          backupIntervalMinutes: Number.isInteger(value.automation?.backupIntervalMinutes) ? value.automation.backupIntervalMinutes : 0,
+        },
         overview: value.overview && typeof value.overview === 'object' ? value.overview : null,
         modules: value.modules && typeof value.modules === 'object' ? value.modules : {},
       };
@@ -627,6 +680,10 @@ window.__ModuleLoader__.load({
       })();
       const blocked = !!busy || dirty || !configured;
       const direction = saved?.direction ?? 'both';
+      const syncEnabled = saved?.automation?.syncEnabled !== false;
+      const backupEnabled = saved?.automation?.backupEnabled !== false;
+      const syncIntervalMinutes = saved?.automation?.syncIntervalMinutes ?? 0;
+      const backupIntervalMinutes = saved?.automation?.backupIntervalMinutes ?? 0;
       const state = stateOf(configured ? saved : null, overview ?? saved?.overview);
 
       function applySettings(value) {
@@ -906,6 +963,14 @@ window.__ModuleLoader__.load({
         void run('preview', async signal => {
           adopt(await request('preview', {}, signal));
         });
+      }
+
+      function updateAutomation(patch) {
+        if (!saved || busy || !configured) return;
+        void run('automation', async signal => {
+          const value = await request('automation', patch, signal);
+          applySettings(value);
+        }, 'automation_saved');
       }
 
       function changeDirection(next) {
@@ -1365,7 +1430,7 @@ window.__ModuleLoader__.load({
                 : h('p', {className: 'kds-note'}, backups?.error ? t('backup_unavailable') : t('backup_empty'))),
             h('div', {className: 'kds-modal-foot'},
               h('button', {
-                type: 'button', disabled: blocked, onClick: createBackupNow,
+                type: 'button', disabled: blocked || !backupEnabled || Number(saved?.retention ?? 0) <= 0, onClick: createBackupNow,
               }, t('backup_now')),
               h('div', {className: 'kds-row'},
                 h('button', {
@@ -1442,7 +1507,7 @@ window.__ModuleLoader__.load({
               configured && h('button', {
                 type: 'button',
                 className: `kds-sm${needsAttention ? ' kds-primary' : ''}`,
-                disabled: blocked,
+                disabled: blocked || !syncEnabled,
                 onClick: onSync,
               }, t(kind === 'failed' ? 'retry' : 'sync')))),
           (kind === 'failed' || isOpen || curOutcomes.length > 0) && h('div', {className: 'kds-mod-drawer'},
@@ -1466,6 +1531,35 @@ window.__ModuleLoader__.load({
           saved && !configured && h('div', {className: 'kds-row'},
             h('p', {className: 'kds-note'}, t('connection_missing')),
             h('button', {type: 'button', className: 'kds-primary', onClick: () => go('connection')}, t('tab_connection'))),
+          saved && configured && h('div', {className: 'kds-auto-bar'},
+            h('div', {className: 'kds-auto-group'},
+              h('label', {className: 'kds-toggle'},
+                h('input', {
+                  type: 'checkbox', checked: syncEnabled, disabled: !!busy || dirty,
+                  onChange: event => updateAutomation({syncEnabled: event.target.checked}),
+                }),
+                h('span', null, t('auto_sync_label'))),
+              h('select', {
+                className: 'kds-interval-select',
+                'aria-label': t('schedule_sync'),
+                value: String(syncIntervalMinutes),
+                disabled: !!busy || dirty || !syncEnabled,
+                onChange: event => updateAutomation({syncIntervalMinutes: Number(event.target.value)}),
+              }, ...SYNC_INTERVALS.map(opt => h('option', {key: opt.value, value: String(opt.value)}, t(opt.label))))),
+            h('div', {className: 'kds-auto-group'},
+              h('label', {className: 'kds-toggle'},
+                h('input', {
+                  type: 'checkbox', checked: backupEnabled, disabled: !!busy || dirty,
+                  onChange: event => updateAutomation({backupEnabled: event.target.checked}),
+                }),
+                h('span', null, t('auto_backup_label'))),
+              h('select', {
+                className: 'kds-interval-select',
+                'aria-label': t('schedule_backup'),
+                value: String(backupIntervalMinutes),
+                disabled: !!busy || dirty || !backupEnabled || Number(saved?.retention ?? 0) <= 0,
+                onChange: event => updateAutomation({backupIntervalMinutes: Number(event.target.value)}),
+              }, ...BACKUP_INTERVALS.map(opt => h('option', {key: opt.value, value: String(opt.value)}, t(opt.label)))))),
           saved && h('div', {className: 'kds-group-card'},
             h('div', {className: 'kds-group-head'},
               h('span', null, t('modules_header').replace('{count}', String(SCOPES.length))),
@@ -1573,7 +1667,7 @@ window.__ModuleLoader__.load({
             h('span', {className: 'kds-endpoint'}, configured ? `${t(saved.transport === 'git' ? 'transport_git' : 'transport_webdav')} · ${targetLabel(saved)}` : t('connection_missing'))),
           configured && page === 'sync' && h('div', {className: 'kds-conn-actions'},
             button('backup_manage', () => openBackupModal('plugins'), blocked),
-            button('sync_all', syncAll, blocked, {className: 'kds-primary'}))),
+            button('sync_all', syncAll, blocked || !syncEnabled, {className: 'kds-primary'}))),
         page === 'sync' ? syncPage() : connectionPage(),
         backupModal());
     }
