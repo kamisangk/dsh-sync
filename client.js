@@ -373,6 +373,7 @@ window.__ModuleLoader__.load({
       .kds-sync .kds-tab[aria-pressed=true]{background:var(--dsw-alias-bg-layer-1);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);box-shadow:0 1px 2px rgba(0,0,0,.18)}
       .kds-sync .kds-conn-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 14px;padding:10px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
       .kds-sync .kds-conn-left{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+      .kds-sync .kds-conn-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;margin-inline-start:auto}
       .kds-sync .kds-pill{font-size:12px;padding:2px 9px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);white-space:nowrap}
       .kds-sync button{box-sizing:border-box;min-height:32px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;color:inherit;background:var(--dsw-alias-bg-layer-2);font:inherit;font-size:13px;padding:5px 12px;transition:all .15s ease;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
       .kds-sync button:enabled{cursor:pointer}.kds-sync button:enabled:hover{filter:brightness(1.1);border-color:var(--dsw-alias-label-secondary)}
@@ -1469,10 +1470,7 @@ window.__ModuleLoader__.load({
             h('div', {className: 'kds-group-head'},
               h('span', null, t('modules_header').replace('{count}', String(SCOPES.length))),
               h('span', null, latestAt ? t('last_attempt').replace('{time}', formatDateTime(latestAt)) : t('never_synced'))),
-            ...SCOPES.map(compactModuleRow)),
-          saved && h('div', {className: 'kds-foot-hint'},
-            h('span', null, t('footer_backup_hint')),
-            h('span', null, t('footer_secret_hint'))));
+            ...SCOPES.map(compactModuleRow)));
       }
 
       // ---- render: connection page ----------------------------------
@@ -1553,8 +1551,7 @@ window.__ModuleLoader__.load({
             button('test', () => void run('test', async signal => {
               const value = await request('test', {}, signal);
               if (value?.overview) setOverview(value.overview);
-            }, 'tested'), !!busy || dirty || !configured)),
-          dirty && h('p', {className: 'kds-note kds-help'}, t('unsaved')));
+            }, 'tested'), !!busy || dirty || !configured)));
       }
 
       // ---- root -----------------------------------------------------
@@ -1574,8 +1571,8 @@ window.__ModuleLoader__.load({
           h('div', {className: 'kds-conn-left'},
             h('span', {className: `kds-dot ${configured ? 'kds-dot-ok' : ''}`, 'aria-hidden': true}),
             h('span', {className: 'kds-endpoint'}, configured ? `${t(saved.transport === 'git' ? 'transport_git' : 'transport_webdav')} · ${targetLabel(saved)}` : t('connection_missing')),
-            configured && h('span', {className: 'kds-pill'}, `${t('retention')} ${saved?.retention ?? 10}`)),
-          configured && page === 'sync' && h('div', {className: 'kds-row'},
+            configured && page === 'sync' && h('span', {className: 'kds-pill'}, `${t('retention')} ${saved?.retention ?? 10}`)),
+          configured && page === 'sync' && h('div', {className: 'kds-conn-actions'},
             button('backup_manage', () => openBackupModal('plugins'), blocked),
             button('sync_all', syncAll, blocked, {className: 'kds-primary'}))),
         page === 'sync' ? syncPage() : connectionPage(),
