@@ -172,7 +172,7 @@ test('end-to-end Git multi-module sync, backup_create, backup_delete and restore
   // Machine A syncs skills & settings
   const syncA1 = await hostA({ action: 'sync', category: 'skills' });
   assert.equal(syncA1.added, 1);
-  assert.equal(syncA1.overview.lastBackup.uploaded, true);
+  assert.equal(syncA1.backup, undefined);
 
   const syncSettingsA = await hostA({ action: 'sync', category: 'settings' });
   assert.equal(syncSettingsA.added, 1);
@@ -192,7 +192,7 @@ test('end-to-end Git multi-module sync, backup_create, backup_delete and restore
   const created = await hostA({ action: 'backup_create', category: 'skills' });
   assert.equal(created.uploaded, true);
   const listed = await hostA({ action: 'backups', category: 'skills' });
-  assert.ok(listed.items.length >= 2);
+  assert.equal(listed.items.length, 1);
   assert.ok(listed.items[0].name.startsWith('dsh-skills.'));
 
   const restored = await hostA({ action: 'restore', category: 'skills', id: created.id });

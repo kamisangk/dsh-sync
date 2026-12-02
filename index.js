@@ -695,27 +695,12 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           const here = await collectModuleData(activeCategory, modulePaths());
           const modAutoRemove = autoCfg.autoRemove === true;
           const shouldAutoApplyMod = item => item.kind === 'install' || item.kind === 'upgrade' || (modAutoRemove && item.kind === 'uninstall');
-          const currentRemote = await dav.readModule(activeCategory);
-          const preview = reconcileModule(here.items, currentRemote.items, modState.baseline ?? []);
-          const remoteWillChange = modMayUpload && JSON.stringify(preview.nextItems) !== JSON.stringify(currentRemote.items);
-          const localWillAutoApply = modMayDownload && modDirectional(preview.items).some(shouldAutoApplyMod);
-          let backupId = null;
-          let backupUploaded = false;
-          if (autoCfg.backupEnabled && settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
-            try {
-              const backup = await buildModuleSnapshot(activeCategory, here);
-              await dav.backupWrite(backup.entry, backup.files, settings.retention, activeCategory);
-              backupId = backup.id;
-              backupUploaded = true;
-            } catch (error) {
-              throw new RequestError(error instanceof Error ? error.message : 'Could not upload the configuration backup.');
-            }
-          }
           let published;
           if (modMayUpload) {
             published = await dav.updateModule(activeCategory, remoteItems => reconcileModule(here.items, remoteItems, modState.baseline ?? []).nextItems);
           } else {
-            published = {items: currentRemote.items, added: 0, updated: 0, removed: 0};
+            const there = await dav.readModule(activeCategory);
+            published = {items: there.items, added: 0, updated: 0, removed: 0};
           }
           const pending = modDirectional(reconcileModule(here.items, published.items, modState.baseline ?? []).items);
           const toAutoApply = modMayDownload ? pending.filter(shouldAutoApplyMod) : [];
@@ -724,10 +709,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           const {items, overview} = await modRecord(afterLocal.items, published.items, {
             outcomes,
             lastSync: {at: new Date().toISOString(), added: published.added ?? 0, updated: published.updated ?? 0, ...(published.removed ? {removed: published.removed} : {})},
-            lastBackup: {at: new Date().toISOString(), id: backupId, uploaded: backupUploaded},
             ...(outcomes.length ? {lastApply: applicationSummary(outcomes)} : {}),
           });
-          return modRemember(items, {overview, added: published.added ?? 0, updated: published.updated ?? 0, ...(published.removed ? {removed: published.removed} : {}), outcomes, ...(backupId ? {backup: backupId} : {})});
+          return modRemember(items, {overview, added: published.added ?? 0, updated: published.updated ?? 0, ...(published.removed ? {removed: published.removed} : {}), outcomes});
         }
         if (input.action === 'apply' || input.action === 'resolve') {
           if (!plan || plan.id !== input.id || plan.category !== activeCategory || Date.now() - plan.at > PLAN_TTL) {
@@ -786,33 +770,10 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         }
         plan = undefined;
         const here = await local();
-        // The backup runs before anything reaches the remote manifest: a failure blocks the sync
-        // instead of leaving the remote with no copy of the configuration that is about to change.
         const mode = mayUpload ? await dav.mode() : undefined;
-        let published;
-        let backupId = null;
-        let backupUploaded = false;
-        if (mayUpload) {
-          const currentRemote = await dav.read();
-          const preview = reconcile(here, currentRemote.entries, state);
-          const remoteWillChange = JSON.stringify(preview.nextEntries) !== JSON.stringify(currentRemote.entries);
-          const autoRemove = autoCfg.autoRemove === true;
-          const localWillAutoApply = mayDownload && directional(preview.items).some(item =>
-            (autoApply && item.kind === 'install') || (autoRemove && item.kind === 'uninstall'));
-          if (autoCfg.backupEnabled && settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
-            try {
-              const backup = await buildSnapshot(here.entries, CATEGORY);
-              await dav.backupWrite(backup.entry, backup.files, settings.retention, CATEGORY);
-              backupId = backup.id;
-              backupUploaded = true;
-            } catch (error) {
-              throw new RequestError(error instanceof Error ? error.message : 'Could not upload the plugin backup.');
-            }
-          }
-          published = await dav.update(entries => reconcile(here, entries, state).nextEntries, settings.retention, {allowRemovals: true});
-        } else {
-          published = await dav.read();
-        }
+        const published = mayUpload
+          ? await dav.update(entries => reconcile(here, entries, state).nextEntries, settings.retention, {allowRemovals: true})
+          : await dav.read();
         const pending = directional(reconcile(here, published.entries, state).items);
         const autoRemove = autoCfg.autoRemove === true;
         const toAutoApply = mayDownload ? pending.filter(item =>
@@ -821,10 +782,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         const {added = 0, updated = 0} = published;
         const {items, ...extra} = await record(await local(), published, {
           ...state.overview, outcomes, lastSync: {at: new Date().toISOString(), added, updated},
-          lastBackup: {at: new Date().toISOString(), id: backupId, uploaded: backupUploaded},
           ...(outcomes.length ? {lastApply: applicationSummary(outcomes)} : {}),
         }, mode);
-        return remember(items, {...extra, added, updated, outcomes, ...(backupId ? {backup: backupId} : {})});
+        return remember(items, {...extra, added, updated, outcomes});
       }
       if (input.action === 'apply' || input.action === 'resolve') {
         if (!plan || plan.id !== input.id || Date.now() - plan.at > PLAN_TTL) throw new RequestError('This plan expired. Preview again.');
@@ -931,8 +891,6 @@ export function createScheduler(operation, {unitMs = 60_000, now = () => new Dat
       if (!configured || !current.automation?.backupEnabled || current.retention <= 0) return;
       for (const cat of [CATEGORY, ...MODULE_CATEGORIES]) {
         if (stopped) break;
-        const catDir = cat === CATEGORY ? current.direction : current.modules?.[cat]?.direction;
-        if (catDir === 'off') continue;
         try { await operation({action: 'backup_create', category: cat}); }
         catch (err) { onError?.('backup', cat, err); }
       }
@@ -1017,7 +975,7 @@ export function apply(ctx) {
     name: 'dsh_plugin_sync',
     description: 'Synchronize this machine\'s DeepSeek Harness plugin inventory over WebDAV or Git. ' +
       'Actions: status, configure, direction, test, preview, sync, apply, resolve, backups, backup_create, backup_delete, restore. No action uninstalls or downgrades. ' +
-      'sync snapshots the current plugin configuration under backup/plugins/ before it touches the manifest. ' +
+      'Sync and remote backups are independent: backup_create creates snapshots under backup/<category>/. ' +
       'backups lists the remote snapshots; restore reinstalls the plugins recorded in one of them. ' +
       'sync respects the saved direction; it installs missing bundles only when downloads are allowed and autoApply is on. ' +
       'apply uses selected plan items. resolve uses the side the user explicitly chose for a named conflict.',

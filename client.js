@@ -93,7 +93,7 @@ window.__ModuleLoader__.load({
       modules_header: 'Sync modules ({count} enabled)',
       diff_short: 'Diff',
       backup_short: 'Backups',
-      footer_backup_hint: 'All backups are stored remotely under backup/<module>/ before changes sync.',
+      footer_backup_hint: 'Backups are stored remotely under backup/<module>/ via manual or scheduled backup.',
       footer_secret_hint: 'API keys stay in the local credential store and are never synced.',
       direction_saved: 'Direction saved.',
       scope_plugins: 'Plugins',
@@ -199,7 +199,7 @@ window.__ModuleLoader__.load({
       backup_manage: 'Manage Backups',
       backup_now: 'Backup Now',
       backup_created: 'Backup created.',
-      backup_note: 'All backups are stored remotely under backup/<module>/ and keep the newest {retention}.',
+      backup_note: 'All backups are stored remotely under backup/<module>/ via manual or scheduled backup and keep the newest {retention}.',
       backup_filename: 'File Name',
       backup_modified: 'Modified',
       backup_size: 'Size',
@@ -209,7 +209,7 @@ window.__ModuleLoader__.load({
       backup_files: 'Files',
       backup_remote: 'Remote',
       backup_local_only: 'Local only',
-      backup_empty: 'No backups yet. Run a sync or create a backup first.',
+      backup_empty: 'No backups yet. Click Backup Now or enable a backup schedule.',
       backup_remote_failed: 'Remote backups could not be read: {error}',
       backup_unavailable: 'Remote backups are currently unavailable. Check your connection and refresh.',
       backup_refresh: 'Refresh',
@@ -291,7 +291,7 @@ window.__ModuleLoader__.load({
       modules_header: '同步模块（{count} 项已启用）',
       diff_short: '差异',
       backup_short: '备份',
-      footer_backup_hint: '所有备份统一存放在远端 backup/<模块>/ 目录，有实际变更时自动上传留档',
+      footer_backup_hint: '所有备份统一存放在远端 backup/<模块>/ 目录，由手动或定时备份独立执行，与同步互不影响',
       footer_secret_hint: 'API 密钥保留在本地凭据库，不参与同步',
       direction_saved: '方向已保存。',
       scope_plugins: '插件',
@@ -397,7 +397,7 @@ window.__ModuleLoader__.load({
       backup_manage: '备份管理',
       backup_now: '立即备份',
       backup_created: '备份已创建。',
-      backup_note: '所有备份均存放在远端 backup/<模块>/ 目录中，有变更同步前自动上传并保留最新 {retention} 份。',
+      backup_note: '所有备份均存放在远端 backup/<模块>/ 目录中，通过手动或定时备份创建并保留最新 {retention} 份。',
       backup_filename: '文件名',
       backup_modified: '修改时间',
       backup_size: '大小',
@@ -407,7 +407,7 @@ window.__ModuleLoader__.load({
       backup_files: '文件',
       backup_remote: '远端',
       backup_local_only: '仅本机',
-      backup_empty: '还没有备份，运行一次同步或点击「立即备份」即可创建。',
+      backup_empty: '还没有备份，点击「立即备份」或开启定时备份即可创建。',
       backup_remote_failed: '读取远端备份失败：{error}',
       backup_unavailable: '暂时无法读取远端备份，请检查连接后刷新。',
       backup_refresh: '刷新',
@@ -1279,7 +1279,6 @@ window.__ModuleLoader__.load({
             setModPlans(prev => ({...prev, [scope.id]: res}));
             setModOutcomes(prev => ({...prev, [scope.id]: Array.isArray(res?.outcomes) ? res.outcomes : []}));
           }
-          await refreshBackups(signal, backupCategory);
         }, 'sync_all_done');
       }
 

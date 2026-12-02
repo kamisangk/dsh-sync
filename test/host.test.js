@@ -335,16 +335,15 @@ test('state keyed on the URL text with a trailing slash is still found and migra
     'the next write lands on the normalized key');
 });
 
-test('sync snapshots the plugin configuration remotely before publishing it', async () => {
-  const {op, save, profile, backups, remote} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}], remote: []});
+test('sync and backup are independent: sync publishes without creating backups and is unaffected by backup errors', async () => {
+  const {op, save, profile, backups, remote, failBackups} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}], remote: []});
   await save();
+  failBackups('WebDAV MKCOL failed (HTTP 507)');
   const synced = await op({action: 'sync'});
   await assert.rejects(readdir(join(profile, '.dsh-sync', 'backups')), /ENOENT/, 'no local backup folder is created');
-  const listed = backups();
-  assert.equal(listed.length, 1);
-  assert.equal(listed[0].id, synced.backup);
-  assert.equal(listed[0].files.length, 1, 'the temp profile has no package files, only the plugin list');
-  assert.deepEqual(remote.map(entry => entry.name), ['local-plugin'], 'the manifest is still published');
+  assert.equal(backups().length, 0, 'sync does not create remote backups');
+  assert.equal(synced.backup, undefined);
+  assert.deepEqual(remote.map(entry => entry.name), ['local-plugin'], 'the manifest is published even when backup storage fails');
 });
 
 test('download direction never writes remote or local backups', async () => {
@@ -355,14 +354,6 @@ test('download direction never writes remote or local backups', async () => {
   await assert.rejects(readdir(join(profile, '.dsh-sync', 'backups')), /ENOENT/);
   assert.equal(backups().length, 0, 'a download-only target never writes backups');
   assert.equal(synced.backup, undefined);
-});
-
-test('a failed backup upload blocks the sync instead of publishing first', async () => {
-  const {op, save, remote, failBackups} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}], remote: []});
-  await save();
-  failBackups('WebDAV MKCOL failed (HTTP 507)');
-  await assert.rejects(op({action: 'sync'}), /HTTP 507/);
-  assert.deepEqual(remote, [], 'the manifest is untouched when the backup cannot be written');
 });
 
 test('retention zero disables backups completely', async () => {
@@ -377,7 +368,7 @@ test('retention zero disables backups completely', async () => {
 test('backups lists remote snapshots and reports remote errors cleanly', async () => {
   const {op, save, failBackups} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}]});
   await save();
-  await op({action: 'sync'});
+  await op({action: 'backup_create', category: 'plugins'});
   const listed = await op({action: 'backups'});
   assert.equal(listed.snapshots.length, 1);
   assert.equal(listed.items.length, 1);
@@ -396,7 +387,7 @@ test('restore reinstalls the recorded plugins, enables rows and never uninstalls
     {name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true},
   ]});
   await save();
-  await op({action: 'sync'});
+  await op({action: 'backup_create', category: 'plugins'});
   const id = backups()[0].id;
   // Drift after the snapshot: the plugin was disabled and another one appeared.
   state.bundles.find(bundle => bundle.name === 'local-plugin').enabled = false;
@@ -412,7 +403,7 @@ test('restore reinstalls the recorded plugins, enables rows and never uninstalls
 test('restore reports an error when the remote backup is gone', async () => {
   const {op, save, backups, dropRemoteBackups} = await fixture({bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}]});
   await save();
-  await op({action: 'sync'});
+  await op({action: 'backup_create', category: 'plugins'});
   const id = backups()[0].id;
   dropRemoteBackups();
   await assert.rejects(op({action: 'restore', id}), /not on the remote side/);
@@ -425,15 +416,15 @@ test('restore rejects an unknown or malformed backup id', async () => {
   await assert.rejects(op({action: 'restore', id: '20260101-000000'}), /not on the remote side/);
 });
 
-test('unchanged sync keeps a local snapshot without uploading redundant remote backups', async () => {
+test('unchanged sync leaves backups untouched', async () => {
   const {op, save, backups} = await fixture({
     bundles: [{name: 'same-plugin', version: '1.0.0', spec: 'same-plugin@1.0.0', source: 'same-plugin@1.0.0', enabled: true}],
     remote: [{name: 'same-plugin', version: '1.0.0', spec: 'same-plugin@1.0.0', enabled: true}],
   });
   await save();
   const synced = await op({action: 'sync'});
-  assert.equal(backups().length, 0, 'no remote backup is uploaded when nothing changes');
-  assert.equal(synced.overview.lastBackup.uploaded, false);
+  assert.equal(backups().length, 0, 'sync does not touch backups');
+  assert.equal(synced.backup, undefined);
 });
 
 test('backup_create and backup_delete manage remote and local snapshots with size metadata', async () => {
@@ -583,7 +574,7 @@ test('baseline-tracked uninstall removes from remote and autoRemove uninstalls o
   assert.equal(planOn.outcomes[0].status, 'applied');
 });
 
-test('module sync failure is attributed to that module overview, not plugins, and scheduled backup skips off modules', async () => {
+test('module sync failure is attributed to that module overview, and scheduled backup runs independently of sync direction', async () => {
   const records = new Map();
   const credentials = {
     readRecord: async k => structuredClone(records.get(k)),
@@ -594,29 +585,29 @@ test('module sync failure is attributed to that module overview, not plugins, an
     mode: async () => 'etag',
     read: async () => ({ entries: [], historyCount: 0 }),
     update: async fn => ({ entries: fn([]), added: 0, updated: 0, historyCount: 0 }),
-    readModule: async cat => {
-      if (cat === 'models') throw new Error('Simulated models read error');
-      return { version: 1, category: cat, items: [] };
+    readModule: async cat => ({ version: 1, category: cat, items: [] }),
+    updateModule: async cat => {
+      if (cat === 'models') throw new Error('Simulated models sync error');
+      return { items: [], added: 0, updated: 0 };
     },
-    updateModule: async () => ({ items: [], added: 0, updated: 0 }),
     backupRead: async () => ({ version: 1, snapshots: [] }),
     backupWrite: async () => ({ index: { version: 1, snapshots: [] }, dropped: [] }),
   });
   const op = syncService(manager, credentials, fakeDav);
   await op({ action: 'save', transport: 'webdav', address: 'https://dav.example/root', dir: 'dsh', username: 'u', password: 'p', retention: 5, autoApply: false });
 
-  await assert.rejects(() => op({ action: 'sync', category: 'models' }), /Simulated models read error/);
+  await assert.rejects(() => op({ action: 'sync', category: 'models' }), /Simulated models sync error/);
   const status = await op({ action: 'status' });
   assert.equal(status.overview?.lastAttempt, undefined, 'plugins overview must not record models failure');
   assert.equal(status.modules?.models?.overview?.lastAttempt?.status, 'failed');
 
-  // Verify createScheduler.runScheduledBackup skips modules with direction === 'off'
+  // Verify createScheduler.runScheduledBackup backs up all 5 modules regardless of sync direction
   const backedUp = [];
   const fakeOp = async req => {
     if (req.action === 'status') {
       return {
-        transport: 'webdav', url: 'https://dav.example/root/dsh', retention: 5, direction: 'both',
-        automation: { syncEnabled: true, backupEnabled: true },
+        transport: 'webdav', url: 'https://dav.example/root/dsh', retention: 5, direction: 'off',
+        automation: { syncEnabled: false, backupEnabled: true },
         modules: { settings: { direction: 'off' }, models: { direction: 'both' }, mcp: { direction: 'off' }, skills: { direction: 'upload' } },
       };
     }
@@ -625,5 +616,5 @@ test('module sync failure is attributed to that module overview, not plugins, an
   };
   const sched = createScheduler(fakeOp);
   await sched.runScheduledBackup();
-  assert.deepEqual(backedUp, ['plugins', 'models', 'skills']);
+  assert.deepEqual(backedUp, ['plugins', 'settings', 'models', 'mcp', 'skills']);
 });
