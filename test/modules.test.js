@@ -510,3 +510,57 @@ test('emptied/reset remote repo re-uploads local configs instead of wiping local
 
   await rm(root, { recursive: true, force: true });
 });
+
+test('concurrent Git module syncs retry rejected non-fast-forward pushes and keep both items', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sync-git-race-'));
+  const bare = join(root, 'remote.git');
+  const profileA = join(root, 'a', 'profiles', 'web');
+  const skillsA = join(root, 'a', 'skills');
+  const profileB = join(root, 'b', 'profiles', 'web');
+  const skillsB = join(root, 'b', 'skills');
+  await mkdir(profileA, { recursive: true });
+  await mkdir(join(skillsA, 'race-a'), { recursive: true });
+  await mkdir(profileB, { recursive: true });
+  await mkdir(join(skillsB, 'race-b'), { recursive: true });
+  await execFileAsync('git', ['init', '--bare', '-b', 'main', bare]);
+  await writeFile(join(skillsA, 'race-a', 'SKILL.md'), '# Race A\n');
+  await writeFile(join(skillsB, 'race-b', 'SKILL.md'), '# Race B\n');
+
+  const makeHost = (profileDir, skillsDir, label) => {
+    const records = new Map();
+    return syncService(
+      { listBundles: async () => [], listPlugins: async () => [] },
+      {
+        readRecord: async k => structuredClone(records.get(k)),
+        modifyRecord: async (k, fn) => { records.set(k, structuredClone(fn(records.get(k)))); },
+      },
+      undefined,
+      () => createGit({ repo: bare, branch: 'main', auth: 'ssh', allowLocalRepo: true, authorName: label, authorEmail: `${label}@local` }),
+      { profileDir, dshHome: join(profileDir, '../..'), skillsDir },
+    );
+  };
+  const hostA = makeHost(profileA, skillsA, 'A');
+  const hostB = makeHost(profileB, skillsB, 'B');
+  const cfg = { action: 'save', transport: 'git', retention: 5, autoApply: true, git: { repo: 'git@github.com:org/repo.git', branch: 'main', auth: 'ssh' } };
+  await hostA(cfg);
+  await hostB(cfg);
+  // Seed initial commit so both writers race on a non-fast-forward push
+  await mkdir(join(skillsA, 'seed'), { recursive: true });
+  await writeFile(join(skillsA, 'seed', 'SKILL.md'), '# Seed\n');
+  await hostA({ action: 'sync', category: 'skills' });
+  await hostB({ action: 'sync', category: 'skills' });
+
+  await Promise.all([
+    hostA({ action: 'sync', category: 'skills' }),
+    hostB({ action: 'sync', category: 'skills' }),
+  ]);
+  await hostA({ action: 'sync', category: 'skills' });
+  await hostB({ action: 'sync', category: 'skills' });
+
+  const aIds = (await collectModuleData('skills', { profileDir: profileA, dshHome: join(profileA, '../..'), skillsDir: skillsA })).items.map(i => i.id).sort();
+  const bIds = (await collectModuleData('skills', { profileDir: profileB, dshHome: join(profileB, '../..'), skillsDir: skillsB })).items.map(i => i.id).sort();
+  assert.deepEqual(aIds, ['race-a', 'race-b', 'seed']);
+  assert.deepEqual(bIds, ['race-a', 'race-b', 'seed']);
+
+  await rm(root, { recursive: true, force: true });
+});
