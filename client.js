@@ -44,7 +44,6 @@ window.__ModuleLoader__.load({
       tab_sync: 'Sync',
       tab_backup: 'Backup',
       tab_connection: 'Connection',
-      badge_paused: 'Paused',
       badge_disabled: 'Disabled',
       schedule_time_label: 'Run at',
       tabs_label: 'Plugin sync views',
@@ -73,8 +72,6 @@ window.__ModuleLoader__.load({
       sync_done: 'Sync finished.',
       sync_all: 'Sync All',
       sync_all_done: 'All modules synced.',
-      auto_sync_label: 'Sync',
-      auto_backup_label: 'Remote backup',
       schedule_sync: 'Sync schedule',
       schedule_backup: 'Backup schedule',
       interval_off: 'Manual only',
@@ -244,7 +241,6 @@ window.__ModuleLoader__.load({
       tab_sync: '同步',
       tab_backup: '备份',
       tab_connection: '连接',
-      badge_paused: '已暂停',
       badge_disabled: '未启用',
       schedule_time_label: '执行时间',
       tabs_label: '插件同步视图',
@@ -273,8 +269,6 @@ window.__ModuleLoader__.load({
       sync_done: '同步完成。',
       sync_all: '全部同步',
       sync_all_done: '全部模块同步完成。',
-      auto_sync_label: '开启同步',
-      auto_backup_label: '开启备份',
       schedule_sync: '定时同步',
       schedule_backup: '定时备份',
       interval_off: '仅手动',
@@ -649,8 +643,6 @@ window.__ModuleLoader__.load({
           autoApply: git.autoApply === true,
         },
         automation: {
-          syncEnabled: value.automation?.syncEnabled !== false,
-          backupEnabled: value.automation?.backupEnabled !== false,
           autoRemove: value.automation?.autoRemove === true,
           syncMode: value.automation?.syncMode ?? (Number(value.automation?.syncIntervalMinutes) > 0 ? 'interval' : 'off'),
           syncIntervalMinutes: Number.isInteger(value.automation?.syncIntervalMinutes) ? value.automation.syncIntervalMinutes : 0,
@@ -742,8 +734,6 @@ window.__ModuleLoader__.load({
       const blocked = !!busy || dirty || !configured;
       const direction = saved?.direction ?? 'both';
       const autoCfg = saved?.automation ?? {};
-      const syncEnabled = autoCfg.syncEnabled !== false;
-      const backupEnabled = autoCfg.backupEnabled !== false;
       const syncMode = autoCfg.syncMode ?? 'off';
       const syncIntervalMinutes = autoCfg.syncIntervalMinutes ?? 0;
       const syncTime = autoCfg.syncTime || '00:00';
@@ -1417,7 +1407,7 @@ window.__ModuleLoader__.load({
               h('div', {style: {minWidth: 0}},
                 h('div', {className: 'kds-mod-name'}, t(`scope_${cat}`)),
                 h('div', {className: 'kds-mod-sub'}, sub))),
-            h('div', null, !configured ? badge('idle', 'badge_unconfigured') : dir === 'off' ? badge('idle', 'badge_disabled') : !syncEnabled ? badge('pending', 'badge_paused') : statusBadge(kind)),
+            h('div', null, !configured ? badge('idle', 'badge_unconfigured') : dir === 'off' ? badge('idle', 'badge_disabled') : statusBadge(kind)),
             h('div', null, h('select', {
               className: 'kds-dir-select',
               'aria-label': `${t(`scope_${cat}`)} · ${t('transport')}`,
@@ -1439,7 +1429,7 @@ window.__ModuleLoader__.load({
               configured && h('button', {
                 type: 'button',
                 className: `kds-sm${needsAttention && dir !== 'off' ? ' kds-primary' : ''}`,
-                disabled: blocked || !syncEnabled || dir === 'off',
+                disabled: blocked || dir === 'off',
                 onClick: onSync,
               }, t(kind === 'failed' ? 'retry' : 'sync')))),
           (kind === 'failed' || isOpen || curOutcomes.length > 0) && h('div', {className: 'kds-mod-drawer'},
@@ -1492,15 +1482,14 @@ window.__ModuleLoader__.load({
           saved && configured && h('div', {className: 'kds-policy-bar'},
             h('div', {className: 'kds-policy-row'},
               h('div', {className: 'kds-policy-left'},
-                switchControl('auto_sync_label', syncEnabled, () => updateAutomation({syncEnabled: !syncEnabled}), !!busy || dirty),
+                switchControl('auto_apply', autoApplyEnabled, () => updateAutomation({autoApply: !autoApplyEnabled}), !!busy || dirty, false, 'auto_apply_hint'),
                 h('span', {className: 'kds-vsep', 'aria-hidden': true}),
-                switchControl('auto_apply', autoApplyEnabled, () => updateAutomation({autoApply: !autoApplyEnabled}), !!busy || dirty || !syncEnabled, true, 'auto_apply_hint'),
-                h('span', {className: 'kds-vsep', 'aria-hidden': true}),
-                switchControl('auto_remove', autoRemoveEnabled, () => updateAutomation({autoRemove: !autoRemoveEnabled}), !!busy || dirty || !syncEnabled, true, 'auto_remove_hint')),
+                switchControl('auto_remove', autoRemoveEnabled, () => updateAutomation({autoRemove: !autoRemoveEnabled}), !!busy || dirty, false, 'auto_remove_hint')),
               h('div', {className: 'kds-policy-right'},
+                h('span', {className: 'kds-note'}, t('schedule_sync')),
                 h('select', {
                   className: 'kds-compact-ctl', 'aria-label': t('schedule_sync'),
-                  value: syncScheduleValue, disabled: !!busy || dirty || !syncEnabled,
+                  value: syncScheduleValue, disabled: !!busy || dirty,
                   onChange: event => onSyncScheduleChange(event.target.value),
                 }, ...SYNC_SCHEDULES.map(opt => h('option', {key: opt.value, value: opt.value}, t(opt.label)))))),
             syncScheduleValue === 'daily' && h('div', {className: 'kds-policy-sub'},
@@ -1508,10 +1497,10 @@ window.__ModuleLoader__.load({
                 h('span', {className: 'kds-note'}, t('schedule_time_label')),
                 h('input', {
                   type: 'time', className: 'kds-compact-ctl kds-time-compact', 'aria-label': t('schedule_sync'),
-                  value: syncTime, disabled: !!busy || dirty || !syncEnabled,
+                  value: syncTime, disabled: !!busy || dirty,
                   onChange: event => { if (event.target.value) updateAutomation({syncMode: 'daily', syncTime: event.target.value}); },
                 })),
-              syncEnabled && h('span', {className: 'kds-next-run'}, t('next_run').replace('{when}', syncTime)))),
+              h('span', {className: 'kds-next-run'}, t('next_run').replace('{when}', syncTime)))),
           saved && h('div', {className: 'kds-group-card'},
             h('div', {className: 'kds-group-head'},
               h('span', null, t('modules_header').replace('{count}', String(
@@ -1556,12 +1545,7 @@ window.__ModuleLoader__.load({
           saved && configured && h('div', {className: 'kds-policy-bar'},
             h('div', {className: 'kds-policy-row'},
               h('div', {className: 'kds-policy-left'},
-                switchControl('auto_backup_label', backupEnabled, () => {
-                  const nextOn = !backupEnabled;
-                  updateAutomation({backupEnabled: nextOn, ...(nextOn && retentionNum <= 0 ? {retention: 10} : {})});
-                }, !!busy || dirty),
-                h('span', {className: 'kds-vsep', 'aria-hidden': true}),
-                h('label', {className: `kds-inline-num${!backupEnabled ? ' kds-dim' : ''}`},
+                h('label', {className: 'kds-inline-num'},
                   h('span', null, t('keep_prefix')),
                   h('input', {
                     type: 'number', min: 1, max: 50, step: 1, inputMode: 'numeric',
@@ -1569,7 +1553,7 @@ window.__ModuleLoader__.load({
                     'aria-label': t('retention'),
                     defaultValue: String(retentionNum > 0 ? retentionNum : 10),
                     key: `ret-${retentionNum}`,
-                    disabled: !!busy || dirty || !backupEnabled,
+                    disabled: !!busy || dirty,
                     onBlur: event => {
                       const n = Math.max(1, Math.min(50, Math.round(Number(event.target.value) || 10)));
                       event.target.value = String(n);
@@ -1579,9 +1563,10 @@ window.__ModuleLoader__.load({
                   }),
                   t('keep_suffix') && h('span', null, t('keep_suffix')))),
               h('div', {className: 'kds-policy-right'},
+                h('span', {className: 'kds-note'}, t('schedule_backup')),
                 h('select', {
                   className: 'kds-compact-ctl', 'aria-label': t('schedule_backup'),
-                  value: backupScheduleValue, disabled: !!busy || dirty || !backupEnabled,
+                  value: backupScheduleValue, disabled: !!busy || dirty,
                   onChange: event => onBackupScheduleChange(event.target.value),
                 }, ...BACKUP_SCHEDULES.map(opt => h('option', {key: opt.value, value: opt.value}, t(opt.label)))))),
             (backupScheduleValue === 'daily' || backupScheduleValue === 'weekly') && h('div', {className: 'kds-policy-sub'},
@@ -1589,15 +1574,15 @@ window.__ModuleLoader__.load({
                 h('span', {className: 'kds-note'}, t('schedule_time_label')),
                 backupScheduleValue === 'weekly' && h('select', {
                   className: 'kds-compact-ctl', 'aria-label': t('schedule_backup'),
-                  value: String(backupWeekday), disabled: !!busy || dirty || !backupEnabled,
+                  value: String(backupWeekday), disabled: !!busy || dirty,
                   onChange: event => updateAutomation({backupMode: 'weekly', backupWeekday: Number(event.target.value), backupTime}),
                 }, ...WEEKDAYS.map((k, idx) => h('option', {key: idx, value: String(idx)}, t(k)))),
                 h('input', {
                   type: 'time', className: 'kds-compact-ctl kds-time-compact', 'aria-label': t('schedule_backup'),
-                  value: backupTime, disabled: !!busy || dirty || !backupEnabled,
+                  value: backupTime, disabled: !!busy || dirty,
                   onChange: event => { if (event.target.value) updateAutomation({backupMode: backupScheduleValue, backupTime: event.target.value}); },
                 })),
-              backupEnabled && h('span', {className: 'kds-next-run'},
+              h('span', {className: 'kds-next-run'},
                 t('next_run').replace('{when}', backupScheduleValue === 'weekly' ? `${t(WEEKDAYS[backupWeekday])} ${backupTime}` : backupTime)))),
           saved && configured && h('div', {className: 'kds-group-card'},
             h('div', {className: 'kds-group-head'},
@@ -1731,9 +1716,9 @@ window.__ModuleLoader__.load({
             h('span', {className: `kds-dot ${configured ? 'kds-dot-ok' : ''}`, 'aria-hidden': true}),
             h('span', {className: 'kds-endpoint'}, configured ? `${t(saved.transport === 'git' ? 'transport_git' : 'transport_webdav')} · ${targetLabel(saved)}` : t('connection_missing'))),
           configured && page === 'sync' && h('div', {className: 'kds-conn-actions'},
-            button('sync_all', syncAll, blocked || !syncEnabled, {className: 'kds-primary'})),
+            button('sync_all', syncAll, blocked, {className: 'kds-primary'})),
           configured && page === 'backup' && h('div', {className: 'kds-conn-actions'},
-            button('backup_now', createBackupNow, blocked || !backupEnabled || retentionNum <= 0, {className: 'kds-primary'}))),
+            button('backup_now', createBackupNow, blocked || retentionNum <= 0, {className: 'kds-primary'}))),
         page === 'sync' ? syncPage() : page === 'backup' ? backupPage() : connectionPage());
     }
 

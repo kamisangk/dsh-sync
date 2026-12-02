@@ -443,35 +443,26 @@ test('backup_create and backup_delete manage remote and local snapshots with siz
   assert.equal(deleted.items.length, 0);
 });
 
-test('automation toggles syncEnabled and backupEnabled and enforces them', async () => {
-  const {op, save, backups, remote} = await fixture({
+test('automation configures schedule intervals and validates ranges', async () => {
+  const {op, save} = await fixture({
     bundles: [{name: 'local-plugin', version: '1.0.0', spec: 'local-plugin@1.0.0', source: 'local-plugin@1.0.0', enabled: true}],
     remote: [],
   });
-  await save({retention: 5});
+  await save();
+  const initial = await op({action: 'status'});
+  assert.equal(initial.automation.syncMode, 'off');
+  assert.equal(initial.automation.backupMode, 'off');
+  assert.equal(initial.automation.syncIntervalMinutes, 0);
 
-  // Disable sync -> sync is rejected
-  const offSync = await op({action: 'automation', syncEnabled: false});
-  assert.equal(offSync.automation.syncEnabled, false);
-  assert.equal(offSync.automation.backupEnabled, true);
-  await assert.rejects(op({action: 'sync'}), /Sync is currently disabled/);
+  const updated = await op({action: 'automation', syncIntervalMinutes: 30, backupIntervalMinutes: 60, autoRemove: true});
+  assert.equal(updated.automation.syncMode, 'interval');
+  assert.equal(updated.automation.backupMode, 'interval');
+  assert.equal(updated.automation.syncIntervalMinutes, 30);
+  assert.equal(updated.automation.backupIntervalMinutes, 60);
+  assert.equal(updated.automation.autoRemove, true);
 
-  // Re-enable sync, disable backup -> sync publishes without creating remote backups, and backup_create is rejected
-  const offBackup = await op({action: 'automation', syncEnabled: true, backupEnabled: false, syncIntervalMinutes: 30, backupIntervalMinutes: 60});
-  assert.equal(offBackup.automation.syncEnabled, true);
-  assert.equal(offBackup.automation.backupEnabled, false);
-  assert.equal(offBackup.automation.syncIntervalMinutes, 30);
-  assert.equal(offBackup.automation.backupIntervalMinutes, 60);
-  await op({action: 'sync'});
-  assert.deepEqual(remote.map(e => e.name), ['local-plugin']);
-  assert.equal(backups().length, 0, 'no remote backup uploaded while backupEnabled is false');
-  await assert.rejects(op({action: 'backup_create', category: 'plugins'}), /Backups are currently disabled/);
-
-  // Re-enable backup -> backup_create succeeds
-  await op({action: 'automation', backupEnabled: true});
-  const created = await op({action: 'backup_create', category: 'plugins'});
-  assert.equal(created.uploaded, true);
-  assert.equal(backups().length, 1);
+  await assert.rejects(op({action: 'automation', syncIntervalMinutes: -5}), /Invalid sync interval/);
+  await assert.rejects(op({action: 'automation', backupIntervalMinutes: 99999}), /Invalid backup interval/);
 });
 
 test('createScheduler executes periodic sync and backup ticks and stops cleanly', async () => {

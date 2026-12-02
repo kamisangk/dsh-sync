@@ -20,8 +20,6 @@ const TARGET_KEY = 'kamisangk-dsh-sync/transport';
 const AUTO_KEY = 'kamisangk-dsh-sync/automation';
 const GIT_DEFAULTS = {repo: '', branch: 'main', auth: 'ssh', token: '', gitUsername: 'x-access-token', authorName: 'DSH Sync', authorEmail: 'dsh-sync@localhost', retention: 10, autoApply: false};
 const AUTO_DEFAULTS = {
-  syncEnabled: true,
-  backupEnabled: true,
   autoRemove: false,
   syncMode: 'off',
   syncIntervalMinutes: 0,
@@ -133,8 +131,6 @@ export function syncService(manager, credentials, connect = createDav, connectGi
     const syncMode = SYNC_MODES.includes(raw?.syncMode) ? raw.syncMode : (syncIntervalMinutes > 0 ? 'interval' : 'off');
     const backupMode = BACKUP_MODES.includes(raw?.backupMode) ? raw.backupMode : (backupIntervalMinutes > 0 ? 'interval' : 'off');
     return {
-      syncEnabled: raw?.syncEnabled !== false,
-      backupEnabled: raw?.backupEnabled !== false,
       autoRemove: raw?.autoRemove === true,
       syncMode,
       syncIntervalMinutes,
@@ -316,14 +312,6 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       if (input.action === 'automation') {
         const cur = settings.automation ?? AUTO_DEFAULTS;
         const nextAuto = {...cur};
-        if (input.syncEnabled !== undefined) {
-          if (typeof input.syncEnabled !== 'boolean') throw new RequestError('Invalid syncEnabled setting.');
-          nextAuto.syncEnabled = input.syncEnabled;
-        }
-        if (input.backupEnabled !== undefined) {
-          if (typeof input.backupEnabled !== 'boolean') throw new RequestError('Invalid backupEnabled setting.');
-          nextAuto.backupEnabled = input.backupEnabled;
-        }
         if (input.autoRemove !== undefined) {
           if (typeof input.autoRemove !== 'boolean') throw new RequestError('Invalid autoRemove setting.');
           nextAuto.autoRemove = input.autoRemove;
@@ -466,7 +454,6 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       const autoApply = isGit ? settings.git.autoApply : settings.autoApply;
       const autoCfg = settings.automation ?? AUTO_DEFAULTS;
       if (input.action === 'sync' || input.action === 'apply' || input.action === 'resolve') {
-        if (!autoCfg.syncEnabled) throw new RequestError('Sync is currently disabled. Enable Sync first.');
         const failCategory = resolveCategory(input.category ?? (['apply', 'resolve'].includes(input.action) ? findPlanCategory(input.id) : undefined));
         reportFailure = error => {
           const message = error instanceof RequestError || error instanceof DavError || error instanceof GitError ? error.message : 'Plugin sync failed.';
@@ -514,9 +501,6 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       }
       if (input.action === 'backup_create') {
         const category = resolveCategory(input.category);
-        if (!autoCfg.backupEnabled) {
-          throw new RequestError('Backups are currently disabled. Enable Remote Backup first.');
-        }
         if (settings.retention <= 0) {
           throw new RequestError('Remote backup retention is 0. Increase retention in Connection settings first.');
         }
@@ -575,7 +559,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           try { desired = parseModuleSnapshotItems(category, files); }
           catch { throw new RequestError(`This backup has no usable ${category} data.`); }
           let safetyId = null;
-          if (autoCfg.backupEnabled && settings.retention > 0) {
+          if (settings.retention > 0) {
             try {
               const safety = await buildModuleSnapshot(category, undefined, id);
               await dav.backupWrite(safety.entry, safety.files, settings.retention, category);
@@ -607,7 +591,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         }
         const here = await local();
         let safetyId = null;
-        if (autoCfg.backupEnabled && settings.retention > 0) {
+        if (settings.retention > 0) {
           try {
             const safety = await buildSnapshot(here.entries, category, id);
             await dav.backupWrite(safety.entry, safety.files, settings.retention, category);
@@ -909,7 +893,7 @@ export function createScheduler(operation, {unitMs = 60_000, now = () => new Dat
     try {
       const current = await operation({action: 'status'});
       const configured = current.transport === 'git' ? !!current.git?.repo : !!current.url;
-      if (!configured || !current.automation?.syncEnabled) return;
+      if (!configured) return;
       for (const cat of [CATEGORY, ...MODULE_CATEGORIES]) {
         if (stopped) break;
         const catDir = cat === CATEGORY ? current.direction : current.modules?.[cat]?.direction;
@@ -930,7 +914,7 @@ export function createScheduler(operation, {unitMs = 60_000, now = () => new Dat
     try {
       const current = await operation({action: 'status'});
       const configured = current.transport === 'git' ? !!current.git?.repo : !!current.url;
-      if (!configured || !current.automation?.backupEnabled || current.retention <= 0) return;
+      if (!configured || current.retention <= 0) return;
       for (const cat of [CATEGORY, ...MODULE_CATEGORIES]) {
         if (stopped) break;
         try { await operation({action: 'backup_create', category: cat}); }
@@ -973,16 +957,14 @@ export function createScheduler(operation, {unitMs = 60_000, now = () => new Dat
     };
     const syncMode = auto.syncMode ?? (auto.syncIntervalMinutes > 0 ? 'interval' : 'off');
     const backupMode = auto.backupMode ?? (auto.backupIntervalMinutes > 0 ? 'interval' : 'off');
-    if (auto.syncEnabled) {
-      if (syncMode === 'interval' && auto.syncIntervalMinutes > 0) {
-        syncIsTimeout = false;
-        syncTimer = setInterval(() => { void runScheduledSync(); }, auto.syncIntervalMinutes * unitMs);
-        syncTimer.unref?.();
-      } else if (syncMode === 'daily') {
-        armClockSync();
-      }
+    if (syncMode === 'interval' && auto.syncIntervalMinutes > 0) {
+      syncIsTimeout = false;
+      syncTimer = setInterval(() => { void runScheduledSync(); }, auto.syncIntervalMinutes * unitMs);
+      syncTimer.unref?.();
+    } else if (syncMode === 'daily') {
+      armClockSync();
     }
-    if (auto.backupEnabled && current.retention > 0) {
+    if (current.retention > 0) {
       if (backupMode === 'interval' && auto.backupIntervalMinutes > 0) {
         backupIsTimeout = false;
         backupTimer = setInterval(() => { void runScheduledBackup(); }, auto.backupIntervalMinutes * unitMs);
@@ -1024,8 +1006,6 @@ export function apply(ctx) {
       type: 'object',
       properties: {
         action: {type: 'string', enum: ['status', 'configure', 'automation', 'direction', 'test', 'preview', 'sync', 'apply', 'resolve', 'backups', 'backup_create', 'backup_delete', 'restore'], description: 'Operation to run.'},
-        syncEnabled: {type: 'boolean', description: 'automation: enable or disable sync.'},
-        backupEnabled: {type: 'boolean', description: 'automation: enable or disable remote backups.'},
         autoRemove: {type: 'boolean', description: 'automation: remove local items deleted on remote during sync.'},
         syncMode: {type: 'string', enum: ['off', 'interval', 'daily'], description: 'automation: sync schedule mode.'},
         syncIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic sync interval in minutes (0 = manual only).'},
@@ -1073,7 +1053,7 @@ export function apply(ctx) {
       if (args.action === 'backup_create') return operation({action: 'backup_create', category: args.category});
       if (args.action === 'backup_delete') return operation({action: 'backup_delete', category: args.category, ids: args.ids});
       if (args.action === 'automation') return operation({
-        action: 'automation', syncEnabled: args.syncEnabled, backupEnabled: args.backupEnabled, autoRemove: args.autoRemove,
+        action: 'automation', autoRemove: args.autoRemove,
         syncMode: args.syncMode, syncIntervalMinutes: args.syncIntervalMinutes, syncTime: args.syncTime,
         backupMode: args.backupMode, backupIntervalMinutes: args.backupIntervalMinutes, backupTime: args.backupTime,
         backupWeekday: args.backupWeekday, retention: args.retention, autoApply: args.autoApply,
