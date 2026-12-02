@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createDav } from '../lib/core.js'
+import { describeSnapshot } from '../lib/backup.js'
 
 const config = { url: 'https://dav.example.net/a/sync', username: 'user', password: 'pass' }
 const manifestPath = '/a/sync/dsh-sync.json'
 const npm = (name, version = '1.0.0', enabled = true) => ({ name, version, spec: `${name}@${version}`, enabled })
 
 // Mimics a server that ignores ETag preconditions (Koofr) but enforces RFC 4918 write locks.
-function mockLockDav({ ignorePreconditions = true, acceptWrongToken = false, holdLockMs = 0 } = {}) {
+function mockLockDav({ ignorePreconditions = true, acceptWrongToken = false, holdLockMs = 0, weakEtag = false } = {}) {
   const files = new Map()
   const locks = new Map()
   const requests = []
   let revision = 0
   let tokens = 0
-  const etag = () => `"rev-${++revision}"`
+  const etag = () => weakEtag ? `W/"rev-${++revision}"` : `"rev-${++revision}"`
   const tokenIn = headers => {
     const header = headers.get('if') ?? ''
     const match = header.match(/^[(]<([^>]+)>[)]$/)
@@ -29,6 +30,7 @@ function mockLockDav({ ignorePreconditions = true, acceptWrongToken = false, hol
     const record = { path: pathname, method, body, headers, status: 0 }
     requests.push(record)
     const locked = locks.has(pathname)
+    if (method === 'MKCOL') { record.status = 201; return new Response(null, { status: 201 }) }
     if (method === 'GET') {
       const file = files.get(pathname)
       record.status = file ? 200 : 404
@@ -119,4 +121,21 @@ test('a server that accepts writes under the wrong lock token is refused', async
   const dav = createDav(config, server.fetcher)
   await assert.rejects(dav.mode(), /neither conditional writes .* nor exclusive write locks/)
   assert.deepEqual(server.manifestWrites(), [])
+})
+test('backupWrite and backupDelete succeed across devices on lock-mode servers with weak ETags', async () => {
+  const server = mockLockDav({ weakEtag: true })
+  const machineA = createDav(config, server.fetcher)
+  const machineB = createDav(config, server.fetcher)
+  const filesA = { 'plugins.json': Buffer.from('{"version":1,"entries":[{"name":"a"}]}\n') }
+  const filesB = { 'plugins.json': Buffer.from('{"version":1,"entries":[{"name":"a"},{"name":"b"}]}\n') }
+
+  await machineA.backupWrite(describeSnapshot('20260101-000001', filesA, '2026-01-01T00:00:01.000Z', 'plugins'), filesA, 5, 'plugins')
+  await machineB.backupWrite(describeSnapshot('20260101-000002', filesB, '2026-01-01T00:00:02.000Z', 'plugins'), filesB, 5, 'plugins')
+
+  const listed = await machineB.backupRead('plugins')
+  assert.deepEqual(listed.snapshots.map(s => s.id), ['20260101-000002', '20260101-000001'])
+  const del = await machineA.backupDelete(['20260101-000001'], 'plugins')
+  assert.deepEqual(del.removed, ['20260101-000001'])
+  assert.deepEqual((await machineB.backupRead('plugins')).snapshots.map(s => s.id), ['20260101-000002'])
+  assert.equal(server.locks.size, 0, 'all backup index locks are released')
 })
