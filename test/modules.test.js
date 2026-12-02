@@ -204,3 +204,163 @@ test('end-to-end Git multi-module sync, backup_create, backup_delete and restore
 
   await rm(root, { recursive: true, force: true });
 });
+
+test('reconcileModule propagates baseline-tracked removals and flags delete-vs-edit conflicts', () => {
+  const item = (id, sha) => ({ id, label: id, sha256: sha.repeat(64) });
+  const res = reconcileModule(
+    [item('remote-gone-same', '1'), item('remote-gone-edited', '2')],
+    [item('local-gone-same', '3'), item('local-gone-edited', '4')],
+    [
+      item('remote-gone-same', '1'),
+      item('remote-gone-edited', '0'),
+      item('local-gone-same', '3'),
+      item('local-gone-edited', '9'),
+    ],
+  );
+  const byId = Object.fromEntries(res.items.map(i => [i.id, i]));
+  assert.equal(byId['remote-gone-same'].kind, 'uninstall');
+  assert.equal(byId['remote-gone-same'].selectable, true);
+  assert.equal(byId['remote-gone-edited'].kind, 'conflict');
+  assert.equal(byId['remote-gone-edited'].reason, 'remote-deleted');
+  assert.equal(byId['remote-gone-edited'].remoteKind, 'uninstall');
+  assert.equal(byId['local-gone-same'].kind, 'local-remove');
+  assert.equal(byId['local-gone-edited'].kind, 'conflict');
+  assert.equal(byId['local-gone-edited'].reason, 'local-deleted');
+  assert.equal(byId['local-gone-edited'].remoteKind, 'install');
+  // local-gone-same is removed from nextItems, while remote-gone-same is NOT re-added
+  assert.deepEqual(res.nextItems.map(i => i.id), ['local-gone-edited']);
+});
+
+test('applyModuleItems uninstalls skills, cordis blocks, and .mcp.json servers safely', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sync-mod-rm-'));
+  const profileDir = join(root, 'profiles', 'web');
+  const skillsDir = join(root, 'skills');
+  await mkdir(profileDir, { recursive: true });
+  await mkdir(join(skillsDir, 'keep-skill'), { recursive: true });
+  await mkdir(join(skillsDir, 'drop-skill'), { recursive: true });
+  await writeFile(join(skillsDir, 'keep-skill', 'SKILL.md'), '# Keep\n');
+  await writeFile(join(skillsDir, 'drop-skill', 'SKILL.md'), '# Drop\n');
+  await writeFile(join(profileDir, 'cordis.patch.yml'), [
+    '- override:',
+    '    id: ui-locale',
+    '    config:',
+    '      language: zh',
+    '- override:',
+    '    id: pi-ai',
+    '    config:',
+    '      providers:',
+    '        deepseek: {}',
+  ].join('\n') + '\n');
+  await writeFile(join(profileDir, '.mcp.json'), JSON.stringify({
+    mcpServers: {
+      keep: { command: 'node', args: ['keep.js'] },
+      drop: { command: 'node', args: ['drop.js'] },
+    },
+  }, null, 2));
+
+  const paths = { profileDir, dshHome: root, skillsDir };
+  const skillRes = await applyModuleItems('skills', [{ kind: 'uninstall', local: { id: 'drop-skill', label: 'drop-skill' } }], paths);
+  assert.equal(skillRes[0].status, 'applied');
+  assert.deepEqual((await collectModuleData('skills', paths)).items.map(i => i.id), ['keep-skill']);
+
+  const settingsRes = await applyModuleItems('settings', [{ kind: 'uninstall', local: { id: 'settings:ui-locale', label: 'ui-locale', source: 'cordis.patch.yml' } }], paths);
+  assert.equal(settingsRes[0].status, 'applied');
+  assert.deepEqual((await collectModuleData('settings', paths)).items.map(i => i.id), []);
+  assert.deepEqual((await collectModuleData('models', paths)).items.map(i => i.id), ['models:pi-ai']);
+
+  const mcpRes = await applyModuleItems('mcp', [{ kind: 'uninstall', local: { id: 'mcp-json:drop', label: 'drop', source: '.mcp.json', serverName: 'drop' } }], paths);
+  assert.equal(mcpRes[0].status, 'applied');
+  assert.deepEqual((await collectModuleData('mcp', paths)).items.map(i => i.id), ['mcp-json:keep']);
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test('config modules auto-overwrite on single-side edits, propagate removals with autoRemove, and flag offline dual edits as conflicts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sync-e2e-ow-'));
+  const bare = join(root, 'remote.git');
+  const profileA = join(root, 'a', 'profiles', 'web');
+  const skillsA = join(root, 'a', 'skills');
+  const profileB = join(root, 'b', 'profiles', 'web');
+  const skillsB = join(root, 'b', 'skills');
+  await mkdir(profileA, { recursive: true });
+  await mkdir(join(skillsA, 'skill-one'), { recursive: true });
+  await mkdir(profileB, { recursive: true });
+  await mkdir(skillsB, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', '-b', 'main', bare]);
+
+  const modelV1 = '- override:\n    id: pi-ai\n    config:\n      defaultModel: deepseek-v1\n';
+  const modelV2 = '- override:\n    id: pi-ai\n    config:\n      defaultModel: deepseek-v2\n';
+  const modelV3A = '- override:\n    id: pi-ai\n    config:\n      defaultModel: deepseek-a\n';
+  const modelV3B = '- override:\n    id: pi-ai\n    config:\n      defaultModel: deepseek-b\n';
+  await writeFile(join(profileA, 'cordis.patch.yml'), modelV1);
+  await writeFile(join(skillsA, 'skill-one', 'SKILL.md'), '# One\n');
+
+  const makeHost = (profileDir, skillsDir) => {
+    const records = new Map();
+    const manager = { listBundles: async () => [], listPlugins: async () => [] };
+    return syncService(
+      manager,
+      {
+        readRecord: async k => structuredClone(records.get(k)),
+        modifyRecord: async (k, fn) => { records.set(k, structuredClone(fn(records.get(k)))); },
+      },
+      undefined,
+      () => createGit({ repo: bare, branch: 'main', auth: 'ssh', allowLocalRepo: true, authorName: 'Test', authorEmail: 'test@local' }),
+      { profileDir, dshHome: join(profileDir, '../..'), skillsDir },
+    );
+  };
+
+  const hostA = makeHost(profileA, skillsA);
+  const hostB = makeHost(profileB, skillsB);
+  const gitCfg = { action: 'save', transport: 'git', retention: 5, autoApply: false, git: { repo: 'git@github.com:org/repo.git', branch: 'main', auth: 'ssh' } };
+  await hostA(gitCfg);
+  await hostB(gitCfg);
+
+  // Initial sync: A pushes models & skills; B pulls them automatically even with plugin autoApply=false
+  await hostA({ action: 'sync', category: 'models' });
+  await hostA({ action: 'sync', category: 'skills' });
+  const bInitModels = await hostB({ action: 'sync', category: 'models' });
+  assert.equal(bInitModels.outcomes.length, 1);
+  assert.equal(bInitModels.overview.lastAttempt.status, 'success');
+  assert.match(await readFile(join(profileB, 'cordis.patch.yml'), 'utf8'), /deepseek-v1/);
+  const bInitSkills = await hostB({ action: 'sync', category: 'skills' });
+  assert.equal(bInitSkills.outcomes.length, 1);
+  assert.equal(await readFile(join(skillsB, 'skill-one', 'SKILL.md'), 'utf8'), '# One\n');
+
+  // Single-side edit on A -> overwrites remote -> B syncs and auto-overwrites local!
+  await writeFile(join(profileA, 'cordis.patch.yml'), modelV2);
+  const aUpd = await hostA({ action: 'sync', category: 'models' });
+  assert.equal(aUpd.updated, 1);
+  const bUpd = await hostB({ action: 'sync', category: 'models' });
+  assert.equal(bUpd.outcomes.length, 1);
+  assert.equal(bUpd.items.length, 0);
+  assert.equal(bUpd.overview.lastAttempt.status, 'success');
+  assert.match(await readFile(join(profileB, 'cordis.patch.yml'), 'utf8'), /deepseek-v2/);
+
+  // Baseline-tracked skill deletion on A -> removed from remote -> B respects autoRemove
+  await rm(join(skillsA, 'skill-one'), { recursive: true, force: true });
+  const aDel = await hostA({ action: 'sync', category: 'skills' });
+  assert.equal(aDel.removed, 1);
+  const bDelOff = await hostB({ action: 'sync', category: 'skills' });
+  assert.equal(bDelOff.outcomes.length, 0);
+  assert.equal(bDelOff.items.some(i => i.kind === 'uninstall'), true);
+  await hostB({ action: 'automation', autoRemove: true });
+  const bDelOn = await hostB({ action: 'sync', category: 'skills' });
+  assert.equal(bDelOn.outcomes.length, 1);
+  assert.equal(bDelOn.outcomes[0].kind, 'uninstall');
+  assert.deepEqual((await collectModuleData('skills', { profileDir: profileB, dshHome: join(profileB, '../..'), skillsDir: skillsB })).items, []);
+
+  // Offline dual edit -> conflict -> resolve remote
+  await writeFile(join(profileA, 'cordis.patch.yml'), modelV3A);
+  await writeFile(join(profileB, 'cordis.patch.yml'), modelV3B);
+  await hostA({ action: 'sync', category: 'models' });
+  const bConflict = await hostB({ action: 'sync', category: 'models' });
+  assert.equal(bConflict.items.length, 1);
+  assert.equal(bConflict.items[0].kind, 'conflict');
+  assert.equal(bConflict.items[0].reason, 'divergent');
+  const resolved = await hostB({ action: 'resolve', category: 'models', id: bConflict.id, name: bConflict.items[0].id, choice: 'remote' });
+  assert.equal(resolved.items.length, 0);
+  assert.match(await readFile(join(profileB, 'cordis.patch.yml'), 'utf8'), /deepseek-a/);
+
+  await rm(root, { recursive: true, force: true });
+});

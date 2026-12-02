@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
       badge_disabled: 'Disabled',
       schedule_time_label: 'Run at',
       tabs_label: 'Plugin sync views',
-      dir_upload: 'Upload only', dir_download: 'Download only', dir_both: 'Two-way backup (union)', dir_off: 'Disabled',
+      dir_upload: 'Upload only', dir_download: 'Download only', dir_both: 'Two-way sync', dir_off: 'Disabled',
       badge_ok: 'Synced',
       badge_failed: 'Sync failed',
       badge_pending: 'Needs attention',
@@ -118,7 +118,9 @@ window.__ModuleLoader__.load({
       webdav_password: 'Password',
       retention: 'Remote backups to keep',
       auto_apply: 'Install missing plugins during sync',
-      auto_remove: 'Uninstall plugins removed on remote',
+      auto_remove: 'Remove local items deleted on remote',
+      view_content: 'View content',
+      module_conflicts_note: 'Both sides changed this item. Choose which side to keep.',
       git_repo: 'Repository URL',
       git_branch: 'Branch',
       git_auth: 'Authentication',
@@ -244,7 +246,7 @@ window.__ModuleLoader__.load({
       badge_disabled: '未启用',
       schedule_time_label: '执行时间',
       tabs_label: '插件同步视图',
-      dir_upload: '仅上传', dir_download: '仅下载', dir_both: '双向备份（并集）', dir_off: '不启用',
+      dir_upload: '仅上传', dir_download: '仅下载', dir_both: '双向同步', dir_off: '不启用',
       badge_ok: '已同步',
       badge_failed: '同步失败',
       badge_pending: '需要处理',
@@ -314,7 +316,9 @@ window.__ModuleLoader__.load({
       webdav_password: '密码',
       retention: '远端备份保留数量',
       auto_apply: '同步时安装缺失插件',
-      auto_remove: '同步时移除远端已删插件',
+      auto_remove: '同步时移除远端已删项',
+      view_content: '查看内容',
+      module_conflicts_note: '两边都改过此配置项，选择保留哪一侧。',
       git_repo: '仓库地址',
       git_branch: '分支',
       git_auth: '认证方式',
@@ -362,7 +366,7 @@ window.__ModuleLoader__.load({
       on: '已启用',
       off: '已禁用',
       install: '安装缺失插件',
-      uninstall: '卸载（远端已移除）',
+      uninstall: '移除（远端已删除）',
       upgrade: '升级',
       enable: '启用',
       disable: '禁用',
@@ -379,8 +383,8 @@ window.__ModuleLoader__.load({
       'unsupported-source': '不支持此安装来源。',
       'no-baseline': '从未同步过，且两边内容不同。',
       divergent: '上次同步后两边都改过。',
-      'remote-deleted': '远端已移除该插件，但本机有新变更。',
-      'local-deleted': '本机已移除该插件，但远端有新变更。',
+      'remote-deleted': '远端已移除此项，但本机有新变更。',
+      'local-deleted': '本机已移除此项，但远端有新变更。',
       'local-change-not-publishable': '这次本机变更不能自动发布。',
       'restart-required': '需要重启 DSH 生效',
       'approval-required': '请到 DSH 插件管理器审核构建脚本权限。',
@@ -553,6 +557,10 @@ window.__ModuleLoader__.load({
       .kds-sync button.kds-sm{min-height:27px;padding:2px 10px;font-size:12px;border-radius:7px}
       .kds-sync .kds-mod-drawer{padding:12px 16px 14px 56px;background:rgba(0,0,0,.14);border-block-start:1px solid var(--dsw-alias-border-l1);display:grid;gap:10px}
       .kds-sync .kds-foot-hint{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 14px;padding:0 4px;font-size:12px;color:var(--dsw-alias-label-secondary);opacity:.8}
+      .kds-sync .kds-diff-summary{font-size:12px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+      .kds-sync .kds-diff-details{margin-top:4px}
+      .kds-sync .kds-diff-details summary{cursor:pointer;font-size:11.5px;color:var(--dsw-alias-brand-primary);user-select:none}
+      .kds-sync .kds-code-preview{margin:6px 0 0;padding:8px 10px;max-height:180px;max-width:340px;overflow:auto;border-radius:6px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--dsw-alias-label-primary)}
       @media (max-width:520px){.kds-sync .kds-mod-row{grid-template-columns:1fr auto;gap:8px}.kds-sync .kds-mod-drawer{padding-inline-start:16px}}
     `;
 
@@ -797,7 +805,14 @@ window.__ModuleLoader__.load({
               setPlanOpen(false);
               setSelected(new Set());
               const value = await request('status', {}, controller.signal).catch(() => null);
-              if (!controller.signal.aborted && value?.overview) setOverview(value.overview);
+              if (!controller.signal.aborted && value) {
+                if (value.overview) setOverview(value.overview);
+                if (value.modules) {
+                  const nextModOv = {};
+                  for (const [k, v] of Object.entries(value.modules)) if (v?.overview) nextModOv[k] = v.overview;
+                  setModOverviews(nextModOv);
+                }
+              }
             }
           }
         } finally {
@@ -1185,10 +1200,44 @@ window.__ModuleLoader__.load({
               result.detail && h('small', null, ` · ${result.detail}`))))));
       }
 
+      function summarizeModSide(side) {
+        const hash = String(side.sha256 ?? '').slice(0, 8);
+        if (side.files && typeof side.files === 'object') {
+          const names = Object.keys(side.files);
+          const head = names.slice(0, 2).join(', ') + (names.length > 2 ? ` +${names.length - 2}` : '');
+          const preview = names.slice(0, 3).map(name => `--- ${name} ---\n${String(side.files[name] ?? '').slice(0, 400)}`).join('\n\n');
+          return {summary: `${names.length} files (${head})`, meta: hash, preview};
+        }
+        if (side.source === '.mcp.json' && side.config && typeof side.config === 'object') {
+          const cfg = side.config;
+          const summary = cfg.url ? String(cfg.url) : cfg.command ? [cfg.command, ...(Array.isArray(cfg.args) ? cfg.args.slice(0, 2) : [])].join(' ') : '.mcp.json';
+          return {summary, meta: `.mcp.json · ${hash}`, preview: JSON.stringify(cfg, null, 2)};
+        }
+        if (typeof side.content === 'string') {
+          const lines = side.content.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#') && !/^-\s*(override|insert):?$/.test(l));
+          const picks = [];
+          for (const line of lines) {
+            if (/^(id|name|target)\s*:/.test(line)) continue;
+            if (/:\s*\S/.test(line)) {
+              picks.push(line.replace(/['"]/g, ''));
+              if (picks.length >= 2) break;
+            }
+          }
+          const summary = picks.length ? picks.join(' · ') : (lines.slice(0, 2).join(' · ') || side.source || 'config');
+          return {summary: summary.length > 72 ? `${summary.slice(0, 69)}…` : summary, meta: `${side.source ?? 'config'} · ${hash}`, preview: side.content};
+        }
+        return {summary: `${side.source ?? 'config'} · ${hash}`, meta: '', preview: ''};
+      }
+
       function formatModSide(side) {
         if (!side) return t('nothing');
-        if (side.files) return `${Object.keys(side.files).length} files · ${String(side.sha256 ?? '').slice(0, 8)}`;
-        return `${side.source ?? 'config'} · ${String(side.sha256 ?? '').slice(0, 8)}`;
+        const info = summarizeModSide(side);
+        return h('div', null,
+          h('div', {className: 'kds-diff-summary'}, info.summary),
+          info.meta && h('small', null, info.meta),
+          info.preview && h('details', {className: 'kds-diff-details'},
+            h('summary', null, t('view_content')),
+            h('pre', {className: 'kds-code-preview'}, info.preview.length > 1400 ? `${info.preview.slice(0, 1400)}\n…` : info.preview)));
       }
 
       function changeModuleDirection(category, nextDir) {
@@ -1300,14 +1349,22 @@ window.__ModuleLoader__.load({
           h('td', null, h('div', {className: 'kds-row'},
             button('keep_local', () => resolveModule(category, item, 'local'), blocked || item.canPublishLocal !== true),
             button('use_remote', () => resolveModule(category, item, 'remote'), blocked || item.canApplyRemote !== true)))));
+        const counts = {
+          up: items.filter(item => ['local-only', 'local-update', 'local-remove'].includes(item.kind)).length,
+          down: items.filter(item => ['install', 'upgrade', 'uninstall'].includes(item.kind)).length,
+          conflict: conflicts.length,
+        };
         return h('section', {'aria-label': t('plan')},
           h('h4', null, t('plan')),
+          h('p', {className: 'kds-note'}, t('plan_counts')
+            .replace('{up}', String(counts.up)).replace('{down}', String(counts.down)).replace('{conflict}', String(counts.conflict))),
           pickable.length > 0 && h(Table, {label: `${category}-plan`, columns: ['pick', 'item_col', 'kind', 'local', 'remote'], t, rows: pickRows}),
           pickable.length > 0 && h('div', {className: 'kds-row'},
             button('apply', () => applyModulePlan(category), blocked || !curPlan.id || curSel.size === 0, {className: 'kds-primary'}),
             h('span', {className: 'kds-note'}, `${t('selected')} · ${curSel.size}`)),
           conflicts.length > 0 && h('section', {'aria-label': t('conflicts')},
             h('h4', null, t('conflicts')),
+            h('p', {className: 'kds-note'}, t('module_conflicts_note')),
             h(Table, {label: `${category}-conflicts`, columns: ['item_col', 'local', 'remote', 'baseline', 'action'], t, rows: conflictRows})));
       }
 
@@ -1318,7 +1375,7 @@ window.__ModuleLoader__.load({
             const modSaved = saved?.modules?.[cat] ?? {};
             const modOv = modOverviews[cat] ?? modSaved.overview ?? null;
             const modDir = modSaved.direction ?? 'both';
-            const kind = stateOf(configured ? saved : null, modOv);
+            const kind = stateOf(configured ? {direction: modDir} : null, modOv);
             const attempt = modOv?.lastAttempt;
             const curPlan = modPlans[cat];
             const isOpen = !!modOpen[cat];
@@ -1520,7 +1577,7 @@ window.__ModuleLoader__.load({
         const modSaved = saved?.modules?.[cat] ?? {};
         const ov = isPlugin ? (overview ?? saved?.overview) : (modOverviews[cat] ?? modSaved.overview ?? null);
         const dir = isPlugin ? direction : (modSaved.direction ?? 'both');
-        const kind = stateOf(configured ? saved : null, ov);
+        const kind = stateOf(configured ? {direction: dir} : null, ov);
         const attempt = ov?.lastAttempt;
         const failReason = kind === 'failed' ? (attempt?.error || t('failed')) : '';
         const curPlan = isPlugin ? plan : modPlans[cat];

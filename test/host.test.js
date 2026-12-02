@@ -582,3 +582,48 @@ test('baseline-tracked uninstall removes from remote and autoRemove uninstalls o
   assert.equal(planOn.outcomes[0].kind, 'uninstall');
   assert.equal(planOn.outcomes[0].status, 'applied');
 });
+
+test('module sync failure is attributed to that module overview, not plugins, and scheduled backup skips off modules', async () => {
+  const records = new Map();
+  const credentials = {
+    readRecord: async k => structuredClone(records.get(k)),
+    modifyRecord: async (k, fn) => { records.set(k, structuredClone(fn(records.get(k)))); },
+  };
+  const manager = { listBundles: async () => [], listPlugins: async () => [] };
+  const fakeDav = () => ({
+    mode: async () => 'etag',
+    read: async () => ({ entries: [], historyCount: 0 }),
+    update: async fn => ({ entries: fn([]), added: 0, updated: 0, historyCount: 0 }),
+    readModule: async cat => {
+      if (cat === 'models') throw new Error('Simulated models read error');
+      return { version: 1, category: cat, items: [] };
+    },
+    updateModule: async () => ({ items: [], added: 0, updated: 0 }),
+    backupRead: async () => ({ version: 1, snapshots: [] }),
+    backupWrite: async () => ({ index: { version: 1, snapshots: [] }, dropped: [] }),
+  });
+  const op = syncService(manager, credentials, fakeDav);
+  await op({ action: 'save', transport: 'webdav', address: 'https://dav.example/root', dir: 'dsh', username: 'u', password: 'p', retention: 5, autoApply: false });
+
+  await assert.rejects(() => op({ action: 'sync', category: 'models' }), /Simulated models read error/);
+  const status = await op({ action: 'status' });
+  assert.equal(status.overview?.lastAttempt, undefined, 'plugins overview must not record models failure');
+  assert.equal(status.modules?.models?.overview?.lastAttempt?.status, 'failed');
+
+  // Verify createScheduler.runScheduledBackup skips modules with direction === 'off'
+  const backedUp = [];
+  const fakeOp = async req => {
+    if (req.action === 'status') {
+      return {
+        transport: 'webdav', url: 'https://dav.example/root/dsh', retention: 5, direction: 'both',
+        automation: { syncEnabled: true, backupEnabled: true },
+        modules: { settings: { direction: 'off' }, models: { direction: 'both' }, mcp: { direction: 'off' }, skills: { direction: 'upload' } },
+      };
+    }
+    if (req.action === 'backup_create') backedUp.push(req.category);
+    return {};
+  };
+  const sched = createScheduler(fakeOp);
+  await sched.runScheduledBackup();
+  assert.deepEqual(backedUp, ['plugins', 'models', 'skills']);
+});

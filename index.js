@@ -459,10 +459,22 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       const autoCfg = settings.automation ?? AUTO_DEFAULTS;
       if (input.action === 'sync' || input.action === 'apply' || input.action === 'resolve') {
         if (!autoCfg.syncEnabled) throw new RequestError('Sync is currently disabled. Enable Sync first.');
-        reportFailure = error => saveState(state.baseline, {...state.overview, lastAttempt: {
-          at: new Date().toISOString(), direction, status: 'failed',
-          error: error instanceof RequestError || error instanceof DavError || error instanceof GitError ? error.message : 'Plugin sync failed.',
-        }});
+        const failCategory = resolveCategory(input.category ?? (['apply', 'resolve'].includes(input.action) ? plan?.category : undefined));
+        reportFailure = error => {
+          const message = error instanceof RequestError || error instanceof DavError || error instanceof GitError ? error.message : 'Plugin sync failed.';
+          if (failCategory !== CATEGORY) {
+            const modPrev = state.modules?.[failCategory] ?? {direction: 'both', baseline: [], overview: {}};
+            return saveModuleState(failCategory, {
+              overview: {
+                ...(modPrev.overview ?? {}),
+                lastAttempt: {at: new Date().toISOString(), direction: modPrev.direction ?? 'both', status: 'failed', error: message},
+              },
+            });
+          }
+          return saveState(state.baseline, {...state.overview, lastAttempt: {
+            at: new Date().toISOString(), direction, status: 'failed', error: message,
+          }});
+        };
       }
       if (!(isGit ? settings.git.repo : settings.url)) throw new RequestError('Save a connection first.');
       let dav;
@@ -640,8 +652,8 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         const modMayUpload = modDir !== 'download';
         const modMayDownload = modDir !== 'upload';
         const modDirectional = items => items.filter(item => item.kind === 'conflict' ||
-          (['local-only', 'local-update'].includes(item.kind) ? modMayUpload : modMayDownload)).map(item => item.kind === 'conflict'
-          ? {...item, canPublishLocal: modMayUpload, canApplyRemote: modMayDownload}
+          (['local-only', 'local-update', 'local-remove'].includes(item.kind) ? modMayUpload : modMayDownload)).map(item => item.kind === 'conflict'
+          ? {...item, canPublishLocal: modMayUpload && item.canPublishLocal !== false, canApplyRemote: modMayDownload && item.canApplyRemote !== false}
           : item);
         const modRecord = async (hereItems, thereItems, extraOverview = {}) => {
           const summary = reconcileModule(hereItems, thereItems, modState.baseline ?? []);
@@ -659,7 +671,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
               at: new Date().toISOString(),
               direction: modDir,
               status: extraOverview.outcomes.some(o => o.status !== 'applied') ? 'failed'
-                : visible.some(i => i.selectable || i.kind === 'conflict' || (modMayUpload && ['local-only', 'local-update'].includes(i.kind))) ? 'pending' : 'success',
+                : visible.some(i => i.selectable || i.kind === 'conflict' || (modMayUpload && ['local-only', 'local-update', 'local-remove'].includes(i.kind))) ? 'pending' : 'success',
             };
             delete nextOverview.outcomes;
           }
@@ -681,39 +693,41 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           if (modDir === 'off') throw new RequestError('This module is disabled. Choose a sync direction first.');
           plan = undefined;
           const here = await collectModuleData(activeCategory, modulePaths());
-          let published;
+          const modAutoRemove = autoCfg.autoRemove === true;
+          const shouldAutoApplyMod = item => item.kind === 'install' || item.kind === 'upgrade' || (modAutoRemove && item.kind === 'uninstall');
+          const currentRemote = await dav.readModule(activeCategory);
+          const preview = reconcileModule(here.items, currentRemote.items, modState.baseline ?? []);
+          const remoteWillChange = modMayUpload && JSON.stringify(preview.nextItems) !== JSON.stringify(currentRemote.items);
+          const localWillAutoApply = modMayDownload && modDirectional(preview.items).some(shouldAutoApplyMod);
           let backupId = null;
           let backupUploaded = false;
-          if (modMayUpload) {
-            const currentRemote = await dav.readModule(activeCategory);
-            const preview = reconcileModule(here.items, currentRemote.items, modState.baseline ?? []);
-            const remoteWillChange = JSON.stringify(preview.nextItems) !== JSON.stringify(currentRemote.items);
-            const localWillAutoApply = modMayDownload && autoApply && modDirectional(preview.items).some(i => i.kind === 'install');
-            if (autoCfg.backupEnabled && settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
-              try {
-                const backup = await buildModuleSnapshot(activeCategory, here);
-                await dav.backupWrite(backup.entry, backup.files, settings.retention, activeCategory);
-                backupId = backup.id;
-                backupUploaded = true;
-              } catch (error) {
-                throw new RequestError(error instanceof Error ? error.message : 'Could not upload the configuration backup.');
-              }
+          if (autoCfg.backupEnabled && settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
+            try {
+              const backup = await buildModuleSnapshot(activeCategory, here);
+              await dav.backupWrite(backup.entry, backup.files, settings.retention, activeCategory);
+              backupId = backup.id;
+              backupUploaded = true;
+            } catch (error) {
+              throw new RequestError(error instanceof Error ? error.message : 'Could not upload the configuration backup.');
             }
+          }
+          let published;
+          if (modMayUpload) {
             published = await dav.updateModule(activeCategory, remoteItems => reconcileModule(here.items, remoteItems, modState.baseline ?? []).nextItems);
           } else {
-            const there = await dav.readModule(activeCategory);
-            published = {items: there.items, added: 0, updated: 0};
+            published = {items: currentRemote.items, added: 0, updated: 0, removed: 0};
           }
           const pending = modDirectional(reconcileModule(here.items, published.items, modState.baseline ?? []).items);
-          const outcomes = modMayDownload && autoApply ? await applyModuleItems(activeCategory, pending.filter(i => i.kind === 'install'), modulePaths()) : [];
+          const toAutoApply = modMayDownload ? pending.filter(shouldAutoApplyMod) : [];
+          const outcomes = toAutoApply.length ? await applyModuleItems(activeCategory, toAutoApply, modulePaths()) : [];
           const afterLocal = outcomes.length ? await collectModuleData(activeCategory, modulePaths()) : here;
           const {items, overview} = await modRecord(afterLocal.items, published.items, {
             outcomes,
-            lastSync: {at: new Date().toISOString(), added: published.added ?? 0, updated: published.updated ?? 0},
+            lastSync: {at: new Date().toISOString(), added: published.added ?? 0, updated: published.updated ?? 0, ...(published.removed ? {removed: published.removed} : {})},
             lastBackup: {at: new Date().toISOString(), id: backupId, uploaded: backupUploaded},
             ...(outcomes.length ? {lastApply: applicationSummary(outcomes)} : {}),
           });
-          return modRemember(items, {overview, added: published.added ?? 0, updated: published.updated ?? 0, outcomes, ...(backupId ? {backup: backupId} : {})});
+          return modRemember(items, {overview, added: published.added ?? 0, updated: published.updated ?? 0, ...(published.removed ? {removed: published.removed} : {}), outcomes, ...(backupId ? {backup: backupId} : {})});
         }
         if (input.action === 'apply' || input.action === 'resolve') {
           if (!plan || plan.id !== input.id || plan.category !== activeCategory || Date.now() - plan.at > PLAN_TTL) {
@@ -726,15 +740,19 @@ export function syncService(manager, credentials, connect = createDav, connectGi
             }
             plan = undefined;
             if (input.choice === 'local') {
-              const there = await dav.updateModule(activeCategory, remoteItems => remoteItems.map(r => r.id === item.id ? item.local : r));
+              const there = await dav.updateModule(activeCategory, remoteItems => {
+                if (item.local === null) return remoteItems.filter(r => r.id !== item.id);
+                const exists = remoteItems.some(r => r.id === item.id);
+                return exists ? remoteItems.map(r => r.id === item.id ? item.local : r) : [...remoteItems, item.local];
+              });
               const afterLocal = await collectModuleData(activeCategory, modulePaths());
               const {items, overview} = await modRecord(afterLocal.items, there.items, {
                 outcomes: [],
-                lastSync: {at: new Date().toISOString(), added: there.added ?? 0, updated: there.updated ?? 0},
+                lastSync: {at: new Date().toISOString(), added: there.added ?? 0, updated: there.updated ?? 0, ...(there.removed ? {removed: there.removed} : {})},
               });
-              return modRemember(items, {overview, added: there.added ?? 0, updated: there.updated ?? 0, outcomes: []});
+              return modRemember(items, {overview, added: there.added ?? 0, updated: there.updated ?? 0, ...(there.removed ? {removed: there.removed} : {}), outcomes: []});
             }
-            const outcomes = await applyModuleItems(activeCategory, [{...item, kind: 'upgrade'}], modulePaths());
+            const outcomes = await applyModuleItems(activeCategory, [{...item, kind: item.remoteKind ?? 'upgrade'}], modulePaths());
             const [afterLocal, there] = await Promise.all([collectModuleData(activeCategory, modulePaths()), dav.readModule(activeCategory)]);
             const {items, overview} = await modRecord(afterLocal.items, there.items, {outcomes, lastApply: applicationSummary(outcomes)});
             return modRemember(items, {overview, outcomes});
@@ -913,6 +931,8 @@ export function createScheduler(operation, {unitMs = 60_000, now = () => new Dat
       if (!configured || !current.automation?.backupEnabled || current.retention <= 0) return;
       for (const cat of [CATEGORY, ...MODULE_CATEGORIES]) {
         if (stopped) break;
+        const catDir = cat === CATEGORY ? current.direction : current.modules?.[cat]?.direction;
+        if (catDir === 'off') continue;
         try { await operation({action: 'backup_create', category: cat}); }
         catch (err) { onError?.('backup', cat, err); }
       }
