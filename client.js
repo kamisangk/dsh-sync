@@ -117,8 +117,10 @@ window.__ModuleLoader__.load({
       webdav_username: 'Username',
       webdav_password: 'Password',
       retention: 'Remote backups to keep',
-      auto_apply: 'Install missing plugins during sync',
-      auto_remove: 'Remove local items deleted on remote',
+      auto_apply: 'Auto-install',
+      auto_apply_hint: 'Install missing plugins during sync',
+      auto_remove: 'Auto-remove',
+      auto_remove_hint: 'Remove local items deleted on remote during sync',
       view_content: 'View content',
       module_conflicts_note: 'Both sides changed this item. Choose which side to keep.',
       git_repo: 'Repository URL',
@@ -315,8 +317,10 @@ window.__ModuleLoader__.load({
       webdav_username: '用户名',
       webdav_password: '密码',
       retention: '远端备份保留数量',
-      auto_apply: '同步时安装缺失插件',
-      auto_remove: '同步时移除远端已删项',
+      auto_apply: '自动补装',
+      auto_apply_hint: '同步时自动安装本机缺失的插件',
+      auto_remove: '同步删除',
+      auto_remove_hint: '同步时移除远端已删除的本机插件与配置项',
       view_content: '查看内容',
       module_conflicts_note: '两边都改过此配置项，选择保留哪一侧。',
       git_repo: '仓库地址',
@@ -452,10 +456,10 @@ window.__ModuleLoader__.load({
       .kds-sync .kds-policy-bar{display:grid;gap:10px;padding:11px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
       .kds-sync .kds-policy-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 14px}
       .kds-sync .kds-policy-sub{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;padding-top:10px;border-block-start:1px solid var(--dsw-alias-border-l1)}
-      .kds-sync .kds-policy-left{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;min-width:0}
+      .kds-sync .kds-policy-left{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;min-width:0}
       .kds-sync .kds-policy-right{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-inline-start:auto}
       .kds-sync .kds-vsep{width:1px;height:14px;background:var(--dsw-alias-border-l1);flex:none}
-      .kds-sync .kds-switch-btn{display:inline-flex;align-items:center;gap:8px;min-height:24px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-primary);font-size:13px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap}
+      .kds-sync .kds-switch-btn{display:inline-flex;align-items:center;gap:6px;min-height:24px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-primary);font-size:13px;font-weight:500;cursor:pointer;user-select:none;white-space:nowrap}
       .kds-sync .kds-switch-btn.kds-subtle{font-weight:400;font-size:12.5px;color:var(--dsw-alias-label-secondary)}
       .kds-sync .kds-switch-btn:enabled:hover{filter:none;border-color:transparent}
       .kds-sync .kds-switch-track{box-sizing:border-box;position:relative;display:inline-block;width:32px;height:18px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l2);transition:background .15s ease,box-shadow .15s ease;flex:none}
@@ -1448,10 +1452,11 @@ window.__ModuleLoader__.load({
                 result.detail && h('small', null, ` · ${result.detail}`)))))));
       }
 
-      function switchControl(label, checked, onToggle, disabled, subtle = false) {
+      function switchControl(label, checked, onToggle, disabled, subtle = false, tip = '') {
         return h('button', {
           type: 'button', role: 'switch', 'aria-checked': checked,
           className: `kds-switch-btn${subtle ? ' kds-subtle' : ''}`,
+          ...(tip ? {title: t(tip)} : {}),
           disabled, onClick: onToggle,
         },
           h('span', {className: 'kds-switch-track', 'aria-hidden': true}),
@@ -1489,9 +1494,9 @@ window.__ModuleLoader__.load({
               h('div', {className: 'kds-policy-left'},
                 switchControl('auto_sync_label', syncEnabled, () => updateAutomation({syncEnabled: !syncEnabled}), !!busy || dirty),
                 h('span', {className: 'kds-vsep', 'aria-hidden': true}),
-                switchControl('auto_apply', autoApplyEnabled, () => updateAutomation({autoApply: !autoApplyEnabled}), !!busy || dirty || !syncEnabled, true),
+                switchControl('auto_apply', autoApplyEnabled, () => updateAutomation({autoApply: !autoApplyEnabled}), !!busy || dirty || !syncEnabled, true, 'auto_apply_hint'),
                 h('span', {className: 'kds-vsep', 'aria-hidden': true}),
-                switchControl('auto_remove', autoRemoveEnabled, () => updateAutomation({autoRemove: !autoRemoveEnabled}), !!busy || dirty || !syncEnabled, true)),
+                switchControl('auto_remove', autoRemoveEnabled, () => updateAutomation({autoRemove: !autoRemoveEnabled}), !!busy || dirty || !syncEnabled, true, 'auto_remove_hint')),
               h('div', {className: 'kds-policy-right'},
                 h('select', {
                   className: 'kds-compact-ctl', 'aria-label': t('schedule_sync'),
