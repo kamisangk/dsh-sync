@@ -129,6 +129,9 @@ test('backupWrite and backupDelete succeed across devices on lock-mode servers w
   const filesA = { 'plugins.json': Buffer.from('{"version":1,"entries":[{"name":"a"}]}\n') }
   const filesB = { 'plugins.json': Buffer.from('{"version":1,"entries":[{"name":"a"},{"name":"b"}]}\n') }
 
+  assert.equal((await machineA.publish([npm('a')])).added, 1)
+  assert.equal((await machineB.publish([npm('b')])).added, 1)
+  assert.deepEqual((await machineA.read()).entries.map(e => e.name), ['a', 'b'])
   await machineA.backupWrite(describeSnapshot('20260101-000001', filesA, '2026-01-01T00:00:01.000Z', 'plugins'), filesA, 5, 'plugins')
   await machineB.backupWrite(describeSnapshot('20260101-000002', filesB, '2026-01-01T00:00:02.000Z', 'plugins'), filesB, 5, 'plugins')
 
