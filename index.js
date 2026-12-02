@@ -22,6 +22,7 @@ const GIT_DEFAULTS = {repo: '', branch: 'main', auth: 'ssh', token: '', gitUsern
 const AUTO_DEFAULTS = {
   syncEnabled: true,
   backupEnabled: true,
+  autoRemove: false,
   syncMode: 'off',
   syncIntervalMinutes: 0,
   syncTime: '00:00',
@@ -127,6 +128,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
     return {
       syncEnabled: raw?.syncEnabled !== false,
       backupEnabled: raw?.backupEnabled !== false,
+      autoRemove: raw?.autoRemove === true,
       syncMode,
       syncIntervalMinutes,
       syncTime: typeof raw?.syncTime === 'string' && TIME_RE.test(raw.syncTime) ? raw.syncTime : '00:00',
@@ -238,6 +240,12 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           }
         } else if (item.kind === 'enable' || item.kind === 'disable') {
           change = await setEnabled(entry.name, item.kind === 'enable');
+        } else if (item.kind === 'uninstall') {
+          if (typeof manager.removeBundle !== 'function') {
+            outcomes.push({name: item.name, kind: item.kind, status: 'failed', detail: 'uninstall-unsupported'});
+            continue;
+          }
+          change = await manager.removeBundle(item.name);
         }
         outcomes.push({name: item.name, kind: item.kind, status: change?.pendingBuilds?.length ? 'approval-required' : change?.application ?? 'failed',
           ...(change?.error?.code ? {detail: change.error.code} : {})});
@@ -307,6 +315,10 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         if (input.backupEnabled !== undefined) {
           if (typeof input.backupEnabled !== 'boolean') throw new RequestError('Invalid backupEnabled setting.');
           nextAuto.backupEnabled = input.backupEnabled;
+        }
+        if (input.autoRemove !== undefined) {
+          if (typeof input.autoRemove !== 'boolean') throw new RequestError('Invalid autoRemove setting.');
+          nextAuto.autoRemove = input.autoRemove;
         }
         if (input.syncMode !== undefined) {
           if (!SYNC_MODES.includes(input.syncMode)) throw new RequestError('Invalid syncMode setting.');
@@ -595,7 +607,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       }
       function directional(items) {
         return items.filter(item => item.kind === 'conflict' || item.kind === 'manual' ||
-          (['local-only', 'local-update'].includes(item.kind) ? mayUpload : mayDownload)).map(item => item.kind === 'conflict'
+          (['local-only', 'local-update', 'local-remove'].includes(item.kind) ? mayUpload : mayDownload)).map(item => item.kind === 'conflict'
           ? {...item, canPublishLocal: mayUpload && item.canPublishLocal, canApplyRemote: mayDownload && item.canApplyRemote}
           : item);
       }
@@ -766,7 +778,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           const currentRemote = await dav.read();
           const preview = reconcile(here, currentRemote.entries, state);
           const remoteWillChange = JSON.stringify(preview.nextEntries) !== JSON.stringify(currentRemote.entries);
-          const localWillAutoApply = mayDownload && autoApply && directional(preview.items).some(item => item.kind === 'install');
+          const autoRemove = autoCfg.autoRemove === true;
+          const localWillAutoApply = mayDownload && directional(preview.items).some(item =>
+            (autoApply && item.kind === 'install') || (autoRemove && item.kind === 'uninstall'));
           if (autoCfg.backupEnabled && settings.retention > 0 && (remoteWillChange || localWillAutoApply)) {
             try {
               const backup = await buildSnapshot(here.entries, CATEGORY);
@@ -777,12 +791,15 @@ export function syncService(manager, credentials, connect = createDav, connectGi
               throw new RequestError(error instanceof Error ? error.message : 'Could not upload the plugin backup.');
             }
           }
-          published = await dav.update(entries => reconcile(here, entries, state).nextEntries, settings.retention);
+          published = await dav.update(entries => reconcile(here, entries, state).nextEntries, settings.retention, {allowRemovals: true});
         } else {
           published = await dav.read();
         }
         const pending = directional(reconcile(here, published.entries, state).items);
-        const outcomes = mayDownload && autoApply ? await applyItems(pending.filter(item => item.kind === 'install')) : [];
+        const autoRemove = autoCfg.autoRemove === true;
+        const toAutoApply = mayDownload ? pending.filter(item =>
+          (autoApply && item.kind === 'install') || (autoRemove && item.kind === 'uninstall')) : [];
+        const outcomes = toAutoApply.length ? await applyItems(toAutoApply) : [];
         const {added = 0, updated = 0} = published;
         const {items, ...extra} = await record(await local(), published, {
           ...state.overview, outcomes, lastSync: {at: new Date().toISOString(), added, updated},
@@ -802,8 +819,10 @@ export function syncService(manager, credentials, connect = createDav, connectGi
             const mode = await dav.mode();
             const there = await dav.update(entries => {
               freshAgainst(item, here, entries);
-              return entries.map(entry => entry.name === item.name ? item.local : entry);
-            }, settings.retention);
+              if (item.local === null) return entries.filter(entry => entry.name !== item.name);
+              const exists = entries.some(entry => entry.name === item.name);
+              return exists ? entries.map(entry => entry.name === item.name ? item.local : entry) : [...entries, item.local];
+            }, settings.retention, {allowRemovals: item.local === null});
             const {items, ...extra} = await record(await local(), there, {
               ...state.overview, outcomes: [], lastSync: {at: new Date().toISOString(), added: there.added, updated: there.updated},
             }, mode);
@@ -988,6 +1007,7 @@ export function apply(ctx) {
         action: {type: 'string', enum: ['status', 'configure', 'automation', 'direction', 'test', 'preview', 'sync', 'apply', 'resolve', 'backups', 'backup_create', 'backup_delete', 'restore'], description: 'Operation to run.'},
         syncEnabled: {type: 'boolean', description: 'automation: enable or disable sync.'},
         backupEnabled: {type: 'boolean', description: 'automation: enable or disable remote backups.'},
+        autoRemove: {type: 'boolean', description: 'automation: uninstall local plugins removed from the remote during sync.'},
         syncIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic sync interval in minutes (0 = manual only).'},
         backupIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic remote backup interval in minutes (0 = manual only).'},
         direction: {type: 'string', enum: ['upload', 'download', 'both', 'off'], description: 'direction: sync rule for the current target.'},
@@ -1029,7 +1049,7 @@ export function apply(ctx) {
       if (args.action === 'backups') return operation({action: 'backups', category: args.category});
       if (args.action === 'backup_create') return operation({action: 'backup_create', category: args.category});
       if (args.action === 'backup_delete') return operation({action: 'backup_delete', category: args.category, ids: args.ids, deleteLocal: args.deleteLocal});
-      if (args.action === 'automation') return operation({action: 'automation', syncEnabled: args.syncEnabled, backupEnabled: args.backupEnabled, syncIntervalMinutes: args.syncIntervalMinutes, backupIntervalMinutes: args.backupIntervalMinutes});
+      if (args.action === 'automation') return operation({action: 'automation', syncEnabled: args.syncEnabled, backupEnabled: args.backupEnabled, autoRemove: args.autoRemove, syncIntervalMinutes: args.syncIntervalMinutes, backupIntervalMinutes: args.backupIntervalMinutes});
       if (args.action === 'restore') return operation({action: 'restore', category: args.category, id: args.id});
       return operation({action: args.action, category: args.category, direction: args.direction});
     },

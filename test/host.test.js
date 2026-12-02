@@ -20,6 +20,11 @@ async function fixture({ bundles = [], plugins = [], remote = [{name:'remote-plu
     listBundles: async () => state.bundles.map(bundle => ({...bundle})),
     listPlugins: async () => state.plugins.map(plugin => ({...plugin})),
     installBundle: async (...args) => { calls.push(['installBundle', ...args]); return {application: 'restart-required'}; },
+    removeBundle: async name => {
+      calls.push(['removeBundle', name]);
+      state.bundles = state.bundles.filter(b => b.name !== name);
+      return {application: 'applied'};
+    },
     setBundleEnabled: async (name, enabled) => {
       calls.push(['setBundleEnabled', name, enabled]);
       const bundle = state.bundles.find(item => item.name === name);
@@ -537,4 +542,43 @@ test('automation updates retention, autoApply, and clock schedule fields directl
   assert.equal(res.automation.backupMode, 'weekly');
   assert.equal(res.automation.backupWeekday, 0);
   assert.equal(res.automation.backupTime, '04:00');
+});
+
+test('baseline-tracked uninstall removes from remote and autoRemove uninstalls on other devices', async () => {
+  const pkg = {name: 'removable-plugin', version: '1.0.0', spec: 'removable-plugin@1.0.0', source: 'removable-plugin@1.0.0', enabled: true};
+  const {op, save, state, calls, remote} = await fixture({bundles: [pkg], remote: []});
+  await save({autoApply: true});
+
+  // 1. Initial sync publishes pkg and establishes baseline
+  await op({action: 'sync'});
+  assert.deepEqual(remote.map(e => e.name), ['removable-plugin']);
+
+  // 2. Local uninstall -> next sync removes pkg from remote instead of reinstalling it
+  state.bundles = [];
+  calls.length = 0;
+  await op({action: 'sync'});
+  assert.deepEqual(remote, [], 'remote entry removed after local uninstall');
+  assert.equal(calls.some(c => c[0] === 'installBundle'), false, 'uninstalled plugin is not reinstalled');
+
+  // 3. Simulate another device that still has pkg in local & baseline, while remote is empty
+  state.bundles = [pkg];
+  await save({autoApply: true});
+  await op({action: 'sync'});
+  remote.length = 0;
+
+  // With autoRemove=false (default): does NOT auto-uninstall, does NOT re-upload to remote
+  calls.length = 0;
+  const planOff = await op({action: 'sync'});
+  assert.deepEqual(remote, [], 'device B does not resurrect deleted plugin on remote');
+  assert.equal(calls.some(c => c[0] === 'removeBundle'), false, 'autoRemove off does not uninstall');
+  assert.equal(planOff.items.some(i => i.name === 'removable-plugin' && i.kind === 'uninstall'), true);
+
+  // With autoRemove=true: sync automatically uninstalls via manager.removeBundle
+  await op({action: 'automation', autoRemove: true});
+  calls.length = 0;
+  const planOn = await op({action: 'sync'});
+  assert.deepEqual(calls, [['removeBundle', 'removable-plugin']]);
+  assert.equal(state.bundles.length, 0);
+  assert.equal(planOn.outcomes[0].kind, 'uninstall');
+  assert.equal(planOn.outcomes[0].status, 'applied');
 });

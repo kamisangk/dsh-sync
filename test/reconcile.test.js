@@ -98,12 +98,22 @@ test('a portable local-only plugin is published; no baseline is invented for a d
   assert.deepEqual(result.baseline, []);
 });
 
-test('a remote row this machine lacks is offered as an install, including a previously synced one', () => {
-  const result = planReconciliation(localOf(), [entry('beta')], [entry('beta')]);
-  assert.deepEqual(result.items.map(item => [item.kind, item.selectable, item.selected, item.canApplyRemote, item.remoteKind]),
+test('a remote row this machine lacks installs on a new device, but propagates deletion when previously synced', () => {
+  const fresh = planReconciliation(localOf(), [entry('beta')], []);
+  assert.deepEqual(fresh.items.map(item => [item.kind, item.selectable, item.selected, item.canApplyRemote, item.remoteKind]),
     [['install', true, true, true, 'install']]);
-  assert.deepEqual(result.nextEntries, [entry('beta')], 'the remote row is preserved');
-  assert.deepEqual(result.baseline, [entry('beta')], 'a missing side never deletes the baseline');
+  assert.deepEqual(fresh.nextEntries, [entry('beta')]);
+
+  const localDel = planReconciliation(localOf(), [entry('beta')], [entry('beta')]);
+  assert.deepEqual(localDel.items.map(item => [item.kind, item.selectable, item.canPublishLocal]),
+    [['local-remove', false, true]]);
+  assert.deepEqual(localDel.nextEntries, []);
+  assert.deepEqual(localDel.baseline, []);
+
+  const remoteDel = planReconciliation(localOf(bundle('beta')), [], [entry('beta')]);
+  assert.deepEqual(remoteDel.items.map(item => [item.kind, item.selectable, item.selected, item.canApplyRemote, item.remoteKind]),
+    [['uninstall', true, false, true, 'uninstall']]);
+  assert.deepEqual(remoteDel.nextEntries, []);
 });
 
 test('equal sides agree silently and establish the baseline', () => {

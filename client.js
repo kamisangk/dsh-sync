@@ -118,6 +118,7 @@ window.__ModuleLoader__.load({
       webdav_password: 'Password',
       retention: 'Remote backups to keep',
       auto_apply: 'Install missing plugins during sync',
+      auto_remove: 'Uninstall plugins removed on remote',
       git_repo: 'Repository URL',
       git_branch: 'Branch',
       git_auth: 'Authentication',
@@ -165,10 +166,12 @@ window.__ModuleLoader__.load({
       on: 'Enabled',
       off: 'Disabled',
       install: 'Install missing plugin',
+      uninstall: 'Uninstall (removed on remote)',
       upgrade: 'Upgrade',
       enable: 'Enable',
       disable: 'Disable',
       'local-only': 'Only on this device',
+      'local-remove': 'Removed on this device',
       'local-update': 'Changed on this device',
       'remote-update': 'Changed on the remote',
       'local-newer': 'This device is newer',
@@ -180,12 +183,15 @@ window.__ModuleLoader__.load({
       'unsupported-source': 'This installation source is not supported.',
       'no-baseline': 'Never synced before and the two sides differ.',
       divergent: 'Both sides changed since the last sync.',
+      'remote-deleted': 'Removed on the remote, but changed on this device.',
+      'local-deleted': 'Removed on this device, but changed on the remote.',
       'local-change-not-publishable': 'This local change cannot be published automatically.',
       'restart-required': 'Restart DSH to activate',
       'approval-required': 'Review build-script approval in DSH Plugin Manager.',
       overridden: 'Overridden by another setting',
       appliedStatus: 'Applied',
       installedStatus: 'Installed',
+      uninstalledStatus: 'Uninstalled',
       backups: 'Backups',
       backup_manager_title: 'Backup Data Management',
       backup_manage: 'Manage Backups',
@@ -308,6 +314,7 @@ window.__ModuleLoader__.load({
       webdav_password: '密码',
       retention: '远端备份保留数量',
       auto_apply: '同步时安装缺失插件',
+      auto_remove: '同步时移除远端已删插件',
       git_repo: '仓库地址',
       git_branch: '分支',
       git_auth: '认证方式',
@@ -355,10 +362,12 @@ window.__ModuleLoader__.load({
       on: '已启用',
       off: '已禁用',
       install: '安装缺失插件',
+      uninstall: '卸载（远端已移除）',
       upgrade: '升级',
       enable: '启用',
       disable: '禁用',
       'local-only': '仅本机有',
+      'local-remove': '本机已移除',
       'local-update': '本机有变更',
       'remote-update': '远端有变更',
       'local-newer': '本机版本较新',
@@ -370,12 +379,15 @@ window.__ModuleLoader__.load({
       'unsupported-source': '不支持此安装来源。',
       'no-baseline': '从未同步过，且两边内容不同。',
       divergent: '上次同步后两边都改过。',
+      'remote-deleted': '远端已移除该插件，但本机有新变更。',
+      'local-deleted': '本机已移除该插件，但远端有新变更。',
       'local-change-not-publishable': '这次本机变更不能自动发布。',
       'restart-required': '需要重启 DSH 生效',
       'approval-required': '请到 DSH 插件管理器审核构建脚本权限。',
       overridden: '被其他设置覆盖',
       appliedStatus: '已应用',
       installedStatus: '已安装',
+      uninstalledStatus: '已卸载',
       backups: '备份',
       backup_manager_title: '备份数据管理',
       backup_manage: '备份管理',
@@ -627,6 +639,7 @@ window.__ModuleLoader__.load({
         automation: {
           syncEnabled: value.automation?.syncEnabled !== false,
           backupEnabled: value.automation?.backupEnabled !== false,
+          autoRemove: value.automation?.autoRemove === true,
           syncMode: value.automation?.syncMode ?? (Number(value.automation?.syncIntervalMinutes) > 0 ? 'interval' : 'off'),
           syncIntervalMinutes: Number.isInteger(value.automation?.syncIntervalMinutes) ? value.automation.syncIntervalMinutes : 0,
           syncTime: typeof value.automation?.syncTime === 'string' ? value.automation.syncTime : '00:00',
@@ -729,6 +742,7 @@ window.__ModuleLoader__.load({
       const backupWeekday = autoCfg.backupWeekday ?? 0;
       const retentionNum = Number(saved?.retention ?? 10);
       const autoApplyEnabled = saved?.autoApply === true;
+      const autoRemoveEnabled = autoCfg.autoRemove === true;
       const syncScheduleValue = syncMode === 'daily' ? 'daily' : syncMode === 'interval' ? (
         SYNC_SCHEDULES.find(s => s.minutes === syncIntervalMinutes)?.value ?? 'off'
       ) : 'off';
@@ -1084,8 +1098,8 @@ window.__ModuleLoader__.load({
         const conflicts = items.filter(item => item.kind === 'conflict');
         const pickable = items.filter(item => item.selectable === true && item.kind !== 'conflict');
         const counts = {
-          up: items.filter(item => ['local-only', 'local-update'].includes(item.kind)).length,
-          down: items.filter(item => ['install', 'upgrade', 'enable', 'disable'].includes(item.kind)).length,
+          up: items.filter(item => ['local-only', 'local-update', 'local-remove'].includes(item.kind)).length,
+          down: items.filter(item => ['install', 'upgrade', 'enable', 'disable', 'uninstall'].includes(item.kind)).length,
           conflict: conflicts.length,
         };
         const pickRows = pickable.map(item => h('tr', {key: item.id},
@@ -1167,7 +1181,7 @@ window.__ModuleLoader__.load({
           outcomes.length > 0 && h('section', {'aria-label': t('outcomes')},
             h('h4', null, t('outcomes')),
             h('ul', null, ...outcomes.map((result, index) => h('li', {key: `${result.name}-${index}`},
-              `${result.name} · ${t(result.status === 'applied' ? (result.kind === 'install' ? 'installedStatus' : 'appliedStatus') : result.status)}`,
+              `${result.name} · ${t(result.status === 'applied' ? (result.kind === 'install' ? 'installedStatus' : result.kind === 'uninstall' ? 'uninstalledStatus' : 'appliedStatus') : result.status)}`,
               result.detail && h('small', null, ` · ${result.detail}`))))));
       }
 
@@ -1563,7 +1577,7 @@ window.__ModuleLoader__.load({
             curOutcomes.length > 0 && h('section', {'aria-label': t('outcomes')},
               h('h4', null, t('outcomes')),
               h('ul', null, ...curOutcomes.map((result, idx) => h('li', {key: `${result.name}-${idx}`},
-                `${result.name} · ${t(result.status === 'applied' ? (result.kind === 'install' ? 'installedStatus' : 'appliedStatus') : result.status)}`,
+                `${result.name} · ${t(result.status === 'applied' ? (result.kind === 'install' ? 'installedStatus' : result.kind === 'uninstall' ? 'uninstalledStatus' : 'appliedStatus') : result.status)}`,
                 result.detail && h('small', null, ` · ${result.detail}`)))))));
       }
 
@@ -1608,7 +1622,9 @@ window.__ModuleLoader__.load({
               h('div', {className: 'kds-policy-left'},
                 switchControl('auto_sync_label', syncEnabled, () => updateAutomation({syncEnabled: !syncEnabled}), !!busy || dirty),
                 h('span', {className: 'kds-vsep', 'aria-hidden': true}),
-                switchControl('auto_apply', autoApplyEnabled, () => updateAutomation({autoApply: !autoApplyEnabled}), !!busy || dirty || !syncEnabled, true)),
+                switchControl('auto_apply', autoApplyEnabled, () => updateAutomation({autoApply: !autoApplyEnabled}), !!busy || dirty || !syncEnabled, true),
+                h('span', {className: 'kds-vsep', 'aria-hidden': true}),
+                switchControl('auto_remove', autoRemoveEnabled, () => updateAutomation({autoRemove: !autoRemoveEnabled}), !!busy || dirty || !syncEnabled, true)),
               h('div', {className: 'kds-policy-right'},
                 h('select', {
                   className: 'kds-compact-ctl', 'aria-label': t('schedule_sync'),
