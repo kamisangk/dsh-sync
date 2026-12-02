@@ -463,3 +463,50 @@ test('multi-module preview plans do not overwrite each other and resolve validat
 
   await rm(root, { recursive: true, force: true });
 });
+
+test('emptied/reset remote repo re-uploads local configs instead of wiping local data when autoRemove is enabled', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sync-reset-remote-'));
+  const bare = join(root, 'remote.git');
+  const profileDir = join(root, 'profiles', 'web');
+  const skillsDir = join(root, 'skills');
+  await mkdir(profileDir, { recursive: true });
+  await mkdir(join(skillsDir, 'keep-me'), { recursive: true });
+  await execFileAsync('git', ['init', '--bare', '-b', 'main', bare]);
+
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '- override:\n    id: pi-ai\n    config:\n      defaultModel: deepseek-v3\n');
+  await writeFile(join(skillsDir, 'keep-me', 'SKILL.md'), '# Important Skill\n');
+
+  const records = new Map();
+  const host = syncService(
+    { listBundles: async () => [], listPlugins: async () => [] },
+    {
+      readRecord: async k => structuredClone(records.get(k)),
+      modifyRecord: async (k, fn) => { records.set(k, structuredClone(fn(records.get(k)))); },
+    },
+    undefined,
+    () => createGit({ repo: bare, branch: 'main', auth: 'ssh', allowLocalRepo: true, authorName: 'Test', authorEmail: 'test@local' }),
+    { profileDir, dshHome: root, skillsDir },
+  );
+  await host({ action: 'save', transport: 'git', retention: 5, autoApply: true, git: { repo: 'git@github.com:org/repo.git', branch: 'main', auth: 'ssh' } });
+  await host({ action: 'automation', autoRemove: true });
+
+  // Initial sync establishes baseline on local machine
+  await host({ action: 'sync', category: 'models' });
+  await host({ action: 'sync', category: 'skills' });
+
+  // User empties/resets the remote repository completely!
+  await rm(bare, { recursive: true, force: true });
+  await execFileAsync('git', ['init', '--bare', '-b', 'main', bare]);
+
+  // Sync again with autoRemove=true: MUST re-upload local data, NEVER delete local files!
+  const resModels = await host({ action: 'sync', category: 'models' });
+  const resSkills = await host({ action: 'sync', category: 'skills' });
+  assert.equal(resModels.added, 1);
+  assert.equal(resModels.outcomes.length, 0);
+  assert.equal(resSkills.added, 1);
+  assert.equal(resSkills.outcomes.length, 0);
+  assert.match(await readFile(join(profileDir, 'cordis.patch.yml'), 'utf8'), /deepseek-v3/);
+  assert.equal(await readFile(join(skillsDir, 'keep-me', 'SKILL.md'), 'utf8'), '# Important Skill\n');
+
+  await rm(root, { recursive: true, force: true });
+});

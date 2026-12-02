@@ -631,8 +631,11 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           ? {...item, canPublishLocal: mayUpload && item.canPublishLocal, canApplyRemote: mayDownload && item.canApplyRemote}
           : item);
       }
-      async function record(here, there, previous = state.overview, mode) {
-        const summary = reconcile(here, there.entries, state);
+      const isMassWipe = (localCount, remoteCount, pendingItems) =>
+        remoteCount === 0 && localCount >= 2 && pendingItems.filter(i => i.kind === 'uninstall').length >= localCount;
+      async function record(here, there, previous = state.overview, mode, effectiveState = state) {
+        const effState = there.exists === false ? {...effectiveState, baseline: {}} : effectiveState;
+        const summary = reconcile(here, there.entries, effState);
         const overview = snapshot(here, there, mode, summary, previous);
         if (previous.outcomes) {
           overview.lastAttempt = attempt(previous.outcomes, directional(summary.items));
@@ -663,8 +666,8 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           (['local-only', 'local-update', 'local-remove'].includes(item.kind) ? modMayUpload : modMayDownload)).map(item => item.kind === 'conflict'
           ? {...item, canPublishLocal: modMayUpload && item.canPublishLocal !== false, canApplyRemote: modMayDownload && item.canApplyRemote !== false}
           : item);
-        const modRecord = async (hereItems, thereItems, extraOverview = {}) => {
-          const summary = reconcileModule(hereItems, thereItems, modState.baseline ?? []);
+        const modRecord = async (hereItems, thereItems, extraOverview = {}, effectiveBaseline = modState.baseline ?? []) => {
+          const summary = reconcileModule(hereItems, thereItems, effectiveBaseline);
           const visible = modDirectional(summary.items);
           const nextOverview = {
             ...(modState.overview ?? {}),
@@ -700,7 +703,8 @@ export function syncService(manager, credentials, connect = createDav, connectGi
 
         if (input.action === 'preview') {
           const [here, there] = await Promise.all([collectModuleData(activeCategory, modulePaths()), dav.readModule(activeCategory)]);
-          const {items, overview} = await modRecord(here.items, there.items);
+          const effBase = there.exists === false ? [] : (modState.baseline ?? []);
+          const {items, overview} = await modRecord(here.items, there.items, {}, effBase);
           return modRemember(items, {overview});
         }
         if (input.action === 'sync') {
@@ -708,15 +712,23 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           plans.delete(activeCategory);
           const here = await collectModuleData(activeCategory, modulePaths());
           const modAutoRemove = autoCfg.autoRemove === true;
-          const shouldAutoApplyMod = item => item.kind === 'install' || item.kind === 'upgrade' || (modAutoRemove && item.kind === 'uninstall');
+          let remoteExisted = true;
           let published;
           if (modMayUpload) {
-            published = await dav.updateModule(activeCategory, remoteItems => reconcileModule(here.items, remoteItems, modState.baseline ?? []).nextItems);
+            published = await dav.updateModule(activeCategory, (remoteItems, meta) => {
+              remoteExisted = meta?.exists !== false;
+              const effBase = remoteExisted ? (modState.baseline ?? []) : [];
+              return reconcileModule(here.items, remoteItems, effBase).nextItems;
+            });
           } else {
             const there = await dav.readModule(activeCategory);
-            published = {items: there.items, added: 0, updated: 0, removed: 0};
+            remoteExisted = there.exists !== false;
+            published = {items: there.items, added: 0, updated: 0, removed: 0, exists: there.exists};
           }
-          const pending = modDirectional(reconcileModule(here.items, published.items, modState.baseline ?? []).items);
+          const effBase = remoteExisted ? (modState.baseline ?? []) : [];
+          const pending = modDirectional(reconcileModule(here.items, published.items, effBase).items);
+          const allowAutoRemove = modAutoRemove && remoteExisted && !isMassWipe(here.items.length, published.items.length, pending);
+          const shouldAutoApplyMod = item => item.kind === 'install' || item.kind === 'upgrade' || (allowAutoRemove && item.kind === 'uninstall');
           const toAutoApply = modMayDownload ? pending.filter(shouldAutoApplyMod) : [];
           const outcomes = toAutoApply.length ? await applyModuleItems(activeCategory, toAutoApply, modulePaths()) : [];
           const afterLocal = outcomes.length ? await collectModuleData(activeCategory, modulePaths()) : here;
@@ -724,7 +736,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
             outcomes,
             lastSync: {at: new Date().toISOString(), added: published.added ?? 0, updated: published.updated ?? 0, ...(published.removed ? {removed: published.removed} : {})},
             ...(outcomes.length ? {lastApply: applicationSummary(outcomes)} : {}),
-          });
+          }, effBase);
           return modRemember(items, {overview, added: published.added ?? 0, updated: published.updated ?? 0, ...(published.removed ? {removed: published.removed} : {}), outcomes});
         }
         if (input.action === 'apply' || input.action === 'resolve') {
@@ -792,19 +804,27 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         plans.delete(CATEGORY);
         const here = await local();
         const mode = mayUpload ? await dav.mode() : undefined;
+        let remoteExisted = true;
         const published = mayUpload
-          ? await dav.update(entries => reconcile(here, entries, state).nextEntries, settings.retention, {allowRemovals: true})
+          ? await dav.update((entries, meta) => {
+              remoteExisted = meta?.exists !== false;
+              const effState = remoteExisted ? state : {...state, baseline: {}};
+              return reconcile(here, entries, effState).nextEntries;
+            }, settings.retention, {allowRemovals: true})
           : await dav.read();
-        const pending = directional(reconcile(here, published.entries, state).items);
+        if (!mayUpload) remoteExisted = published.exists !== false;
+        const effState = remoteExisted ? state : {...state, baseline: {}};
+        const pending = directional(reconcile(here, published.entries, effState).items);
         const autoRemove = autoCfg.autoRemove === true;
+        const allowAutoRemove = autoRemove && remoteExisted && !isMassWipe(here.entries.length, published.entries.length, pending);
         const toAutoApply = mayDownload ? pending.filter(item =>
-          (autoApply && item.kind === 'install') || (autoRemove && item.kind === 'uninstall')) : [];
+          (autoApply && item.kind === 'install') || (allowAutoRemove && item.kind === 'uninstall')) : [];
         const outcomes = toAutoApply.length ? await applyItems(toAutoApply) : [];
         const {added = 0, updated = 0} = published;
         const {items, ...extra} = await record(await local(), published, {
           ...state.overview, outcomes, lastSync: {at: new Date().toISOString(), added, updated},
           ...(outcomes.length ? {lastApply: applicationSummary(outcomes)} : {}),
-        }, mode);
+        }, mode, effState);
         return remember(items, {...extra, added, updated, outcomes});
       }
       if (input.action === 'apply' || input.action === 'resolve') {

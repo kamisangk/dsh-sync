@@ -618,3 +618,24 @@ test('module sync failure is attributed to that module overview, and scheduled b
   await sched.runScheduledBackup();
   assert.deepEqual(backedUp, ['plugins', 'settings', 'models', 'mcp', 'skills']);
 });
+
+test('emptied/missing remote manifest never wipes local plugins even with autoRemove enabled, and mass-wipe is blocked', async () => {
+  const {op, save, state, calls, remote} = await fixture({
+    bundles: [
+      {name: 'plugin-a', version: '1.0.0', spec: 'plugin-a@1.0.0', source: 'plugin-a@1.0.0', enabled: true},
+      {name: 'plugin-b', version: '1.0.0', spec: 'plugin-b@1.0.0', source: 'plugin-b@1.0.0', enabled: true},
+    ],
+    remote: [],
+  });
+  await save();
+  await op({action: 'automation', autoRemove: true});
+  await op({action: 'sync'});
+  assert.equal(remote.length, 2);
+
+  // Case 1: Remote is wiped to an empty existing list (mass-wipe of 2+ plugins) -> autoRemove must refuse!
+  remote.length = 0;
+  const wiped = await op({action: 'sync'});
+  assert.equal(calls.some(c => c[0] === 'removeBundle'), false, 'mass-wipe must not auto-remove all local plugins');
+  assert.equal(state.bundles.length, 2);
+  assert.equal(wiped.items.filter(i => i.kind === 'uninstall').length, 2);
+});
