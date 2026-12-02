@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -361,6 +362,104 @@ test('config modules auto-overwrite on single-side edits, propagate removals wit
   const resolved = await hostB({ action: 'resolve', category: 'models', id: bConflict.id, name: bConflict.items[0].id, choice: 'remote' });
   assert.equal(resolved.items.length, 0);
   assert.match(await readFile(join(profileB, 'cordis.patch.yml'), 'utf8'), /deepseek-a/);
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test('applyModuleItems prunes stale skill files on upgrade so sha256 converges cleanly', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sync-skill-prune-'));
+  const profileDir = join(root, 'profiles', 'web');
+  const skillsDir = join(root, 'skills');
+  await mkdir(join(skillsDir, 'demo-skill', 'scripts'), { recursive: true });
+  await writeFile(join(skillsDir, 'demo-skill', 'SKILL.md'), '# Old\n');
+  await writeFile(join(skillsDir, 'demo-skill', 'scripts', 'obsolete.py'), 'print(1)\n');
+  await writeFile(join(skillsDir, 'demo-skill', '.keep'), 'hidden\n');
+
+  const paths = { profileDir, dshHome: root, skillsDir };
+  const targetFiles = { 'SKILL.md': '# New\n' };
+  const outcomes = await applyModuleItems('skills', [{
+    kind: 'upgrade',
+    remote: { id: 'demo-skill', label: 'demo-skill', source: 'skills-dir', files: targetFiles },
+  }], paths);
+  assert.equal(outcomes[0].status, 'applied');
+  const collected = await collectModuleData('skills', paths);
+  assert.equal(collected.items.length, 1);
+  assert.deepEqual(Object.keys(collected.items[0].files), ['SKILL.md']);
+  assert.equal(collected.items[0].files['SKILL.md'], '# New\n');
+  assert.equal(await readFile(join(skillsDir, 'demo-skill', '.keep'), 'utf8'), 'hidden\n');
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test('multi-module preview plans do not overwrite each other and resolve validates freshness', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sync-multi-plan-'));
+  const bare = join(root, 'remote.git');
+  const profileDir = join(root, 'profiles', 'web');
+  const skillsDir = join(root, 'skills');
+  await mkdir(profileDir, { recursive: true });
+  await mkdir(skillsDir, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', '-b', 'main', bare]);
+
+  await writeFile(join(profileDir, 'cordis.patch.yml'), [
+    '- override:',
+    '    id: ui-locale',
+    '    config:',
+    '      language: zh',
+    '- override:',
+    '    id: pi-ai',
+    '    config:',
+    '      defaultModel: local-m',
+  ].join('\n') + '\n');
+
+  const git = createGit({ repo: bare, branch: 'main', auth: 'ssh', allowLocalRepo: true, authorName: 'Test', authorEmail: 'test@local' });
+  const remoteSettings = '- override:\n    id: ui-locale\n    config:\n      language: en';
+  const remoteModels = '- override:\n    id: pi-ai\n    config:\n      defaultModel: remote-m';
+  const sha = s => createHash('sha256').update(s, 'utf8').digest('hex');
+  await git.updateModule('settings', () => [{
+    id: 'settings:ui-locale', label: 'ui-locale', source: 'cordis.patch.yml',
+    content: remoteSettings, sha256: sha(remoteSettings),
+  }]);
+  await git.updateModule('models', () => [{
+    id: 'models:pi-ai', label: 'pi-ai', source: 'cordis.patch.yml',
+    content: remoteModels, sha256: sha(remoteModels),
+  }]);
+
+  const records = new Map();
+  const host = syncService(
+    { listBundles: async () => [], listPlugins: async () => [] },
+    {
+      readRecord: async k => structuredClone(records.get(k)),
+      modifyRecord: async (k, fn) => { records.set(k, structuredClone(fn(records.get(k)))); },
+    },
+    undefined,
+    () => git,
+    { profileDir, dshHome: root, skillsDir },
+  );
+  await host({ action: 'save', transport: 'git', retention: 5, autoApply: false, git: { repo: 'git@github.com:org/repo.git', branch: 'main', auth: 'ssh' } });
+
+  const pSettings = await host({ action: 'preview', category: 'settings' });
+  const pModels = await host({ action: 'preview', category: 'models' });
+  assert.equal(pSettings.items[0].kind, 'conflict');
+  assert.equal(pModels.items[0].kind, 'conflict');
+
+  const resolvedSettings = await host({ action: 'resolve', category: 'settings', id: pSettings.id, name: 'settings:ui-locale', choice: 'remote' });
+  assert.equal(resolvedSettings.items.length, 0);
+  assert.match(await readFile(join(profileDir, 'cordis.patch.yml'), 'utf8'), /language: en/);
+
+  await writeFile(join(profileDir, 'cordis.patch.yml'), [
+    '- override:',
+    '    id: ui-locale',
+    '    config:',
+    '      language: en',
+    '- override:',
+    '    id: pi-ai',
+    '    config:',
+    '      defaultModel: drifted-m',
+  ].join('\n') + '\n');
+  await assert.rejects(
+    () => host({ action: 'resolve', category: 'models', id: pModels.id, name: 'models:pi-ai', choice: 'remote' }),
+    /Preview again/,
+  );
 
   await rm(root, { recursive: true, force: true });
 });

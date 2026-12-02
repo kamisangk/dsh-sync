@@ -89,8 +89,15 @@ function publicSettings(settings, state) {
 }
 
 export function syncService(manager, credentials, connect = createDav, connectGit = createGit, paths = {}, hooks = {}) {
-  let plan;
+  const plans = new Map();
   let busy = false;
+  const findPlanCategory = id => {
+    if (!id) return undefined;
+    for (const [cat, entry] of plans.entries()) {
+      if (entry?.id === id) return cat;
+    }
+    return undefined;
+  };
   // Tests hand over an isolated profile directory; the Host always leaves `paths` empty.
   const profileDir = () => paths.profileDir ?? process.env.DSH_PROFILE_DIR ?? process.env.DSH_PROFILE ?? process.cwd();
   const local = async () => inventory(await manager.listBundles(), await manager.listPlugins());
@@ -259,8 +266,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
   function remember(items, extra) {
     // Detach the plan from live manager/remote objects so a later change cannot rewrite the plan it is compared against.
     const snapshot = structuredClone(items);
-    plan = {id: randomUUID(), at: Date.now(), items: snapshot};
-    return {id: plan.id, items: structuredClone(snapshot), ...extra};
+    const entry = {id: randomUUID(), at: Date.now(), category: CATEGORY, items: snapshot};
+    plans.set(CATEGORY, entry);
+    return {id: entry.id, items: structuredClone(snapshot), ...extra};
   }
 
   return async function operation(input) {
@@ -297,7 +305,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         if (!DIRECTIONS.includes(input.direction)) throw new RequestError('Invalid sync direction.');
         if (!(settings.transport === 'git' ? settings.git.repo : settings.url)) throw new RequestError('Save a connection first.');
         const cat = resolveCategory(input.category);
-        plan = undefined;
+        plans.delete(cat);
         if (cat !== CATEGORY) {
           await saveModuleState(cat, {direction: input.direction});
           return publicSettings(settings, state);
@@ -409,7 +417,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           try { connectGit(updated); } catch (error) { throw new RequestError(error.message); }
           await credentials.modifyRecord(GIT_KEY, () => ({kind: 'grant', payload: updated}));
           await credentials.modifyRecord(TARGET_KEY, () => ({kind: 'grant', payload: {transport: 'git'}}));
-          plan = undefined;
+          plans.clear();
           const next = {...settings, retention: updated.retention, git: updated, transport: 'git'};
           hooks.onSettingsChange?.();
           return publicSettings(next, await readState(next));
@@ -449,7 +457,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         try { connect(updated) } catch (error) { throw new RequestError(error instanceof Error ? error.message : 'Invalid WebDAV settings.') }
         await credentials.modifyRecord(KEY, () => ({kind: 'grant', payload: updated}));
         await credentials.modifyRecord(TARGET_KEY, () => ({kind: 'grant', payload: {transport: 'webdav'}}));
-        plan = undefined;
+        plans.clear();
         const next = {...settings, ...updated, transport: 'webdav'};
         hooks.onSettingsChange?.();
         return publicSettings(next, await readState(next));
@@ -459,7 +467,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       const autoCfg = settings.automation ?? AUTO_DEFAULTS;
       if (input.action === 'sync' || input.action === 'apply' || input.action === 'resolve') {
         if (!autoCfg.syncEnabled) throw new RequestError('Sync is currently disabled. Enable Sync first.');
-        const failCategory = resolveCategory(input.category ?? (['apply', 'resolve'].includes(input.action) ? plan?.category : undefined));
+        const failCategory = resolveCategory(input.category ?? (['apply', 'resolve'].includes(input.action) ? findPlanCategory(input.id) : undefined));
         reportFailure = error => {
           const message = error instanceof RequestError || error instanceof DavError || error instanceof GitError ? error.message : 'Plugin sync failed.';
           if (failCategory !== CATEGORY) {
@@ -645,7 +653,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         await saveState(state.baseline, overview);
         return {mode, overview};
       }
-      const activeCategory = resolveCategory(input.category ?? (['apply', 'resolve'].includes(input.action) ? plan?.category : undefined));
+      const activeCategory = resolveCategory(input.category ?? (['apply', 'resolve'].includes(input.action) ? findPlanCategory(input.id) : undefined));
       if (activeCategory !== CATEGORY && ['preview', 'sync', 'apply', 'resolve'].includes(input.action)) {
         const modState = state.modules?.[activeCategory] ?? {direction: 'both', baseline: [], overview: {}};
         const modDir = modState.direction ?? 'both';
@@ -680,8 +688,14 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         };
         const modRemember = (items, extra) => {
           const snap = structuredClone(items);
-          plan = {id: randomUUID(), at: Date.now(), category: activeCategory, items: snap};
-          return {id: plan.id, category: activeCategory, items: structuredClone(snap), ...extra};
+          const entry = {id: randomUUID(), at: Date.now(), category: activeCategory, items: snap};
+          plans.set(activeCategory, entry);
+          return {id: entry.id, category: activeCategory, items: structuredClone(snap), ...extra};
+        };
+        const modFreshAgainst = (item, hereItems, thereItems) => {
+          const fresh = modDirectional(reconcileModule(hereItems, thereItems, modState.baseline ?? []).items).find(c => c.id === item.id);
+          if (JSON.stringify(fresh) !== JSON.stringify(item)) throw new RequestError('The configuration changed. Preview again.');
+          return fresh;
         };
 
         if (input.action === 'preview') {
@@ -691,7 +705,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         }
         if (input.action === 'sync') {
           if (modDir === 'off') throw new RequestError('This module is disabled. Choose a sync direction first.');
-          plan = undefined;
+          plans.delete(activeCategory);
           const here = await collectModuleData(activeCategory, modulePaths());
           const modAutoRemove = autoCfg.autoRemove === true;
           const shouldAutoApplyMod = item => item.kind === 'install' || item.kind === 'upgrade' || (modAutoRemove && item.kind === 'uninstall');
@@ -714,17 +728,20 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           return modRemember(items, {overview, added: published.added ?? 0, updated: published.updated ?? 0, ...(published.removed ? {removed: published.removed} : {}), outcomes});
         }
         if (input.action === 'apply' || input.action === 'resolve') {
-          if (!plan || plan.id !== input.id || plan.category !== activeCategory || Date.now() - plan.at > PLAN_TTL) {
+          const activePlan = plans.get(activeCategory);
+          if (!activePlan || activePlan.id !== input.id || Date.now() - activePlan.at > PLAN_TTL) {
             throw new RequestError('This plan expired. Preview again.');
           }
           if (input.action === 'resolve') {
-            const item = plan.items.find(c => (c.id === input.name || c.name === input.name) && c.kind === 'conflict');
+            const item = activePlan.items.find(c => (c.id === input.name || c.name === input.name) && c.kind === 'conflict');
             if (!item || !((input.choice === 'local' && item.canPublishLocal) || (input.choice === 'remote' && item.canApplyRemote))) {
               throw new RequestError('This conflict choice is not available.');
             }
-            plan = undefined;
+            plans.delete(activeCategory);
+            const hereNow = await collectModuleData(activeCategory, modulePaths());
             if (input.choice === 'local') {
               const there = await dav.updateModule(activeCategory, remoteItems => {
+                modFreshAgainst(item, hereNow.items, remoteItems);
                 if (item.local === null) return remoteItems.filter(r => r.id !== item.id);
                 const exists = remoteItems.some(r => r.id === item.id);
                 return exists ? remoteItems.map(r => r.id === item.id ? item.local : r) : [...remoteItems, item.local];
@@ -736,21 +753,25 @@ export function syncService(manager, credentials, connect = createDav, connectGi
               });
               return modRemember(items, {overview, added: there.added ?? 0, updated: there.updated ?? 0, ...(there.removed ? {removed: there.removed} : {}), outcomes: []});
             }
+            const currentRemote = await dav.readModule(activeCategory);
+            modFreshAgainst(item, hereNow.items, currentRemote.items);
             const outcomes = await applyModuleItems(activeCategory, [{...item, kind: item.remoteKind ?? 'upgrade'}], modulePaths());
-            const [afterLocal, there] = await Promise.all([collectModuleData(activeCategory, modulePaths()), dav.readModule(activeCategory)]);
-            const {items, overview} = await modRecord(afterLocal.items, there.items, {outcomes, lastApply: applicationSummary(outcomes)});
+            const afterLocal = await collectModuleData(activeCategory, modulePaths());
+            const {items, overview} = await modRecord(afterLocal.items, currentRemote.items, {outcomes, lastApply: applicationSummary(outcomes)});
             return modRemember(items, {overview, outcomes});
           }
           if (!Array.isArray(input.selected) || !input.selected.length || input.selected.some(id => typeof id !== 'string')) {
             throw new RequestError('Select at least one change.');
           }
           const sel = new Set(input.selected);
-          const chosen = plan.items.filter(item => sel.has(item.id) && item.selectable);
+          const chosen = activePlan.items.filter(item => sel.has(item.id) && item.selectable);
           if (chosen.length !== sel.size) throw new RequestError('This plan does not contain all the selected changes.');
-          plan = undefined;
+          plans.delete(activeCategory);
+          const [hereNow, currentRemote] = await Promise.all([collectModuleData(activeCategory, modulePaths()), dav.readModule(activeCategory)]);
+          for (const item of chosen) modFreshAgainst(item, hereNow.items, currentRemote.items);
           const outcomes = await applyModuleItems(activeCategory, chosen, modulePaths());
-          const [afterLocal, there] = await Promise.all([collectModuleData(activeCategory, modulePaths()), dav.readModule(activeCategory)]);
-          const {overview} = await modRecord(afterLocal.items, there.items, {outcomes, lastApply: applicationSummary(outcomes)});
+          const afterLocal = await collectModuleData(activeCategory, modulePaths());
+          const {overview} = await modRecord(afterLocal.items, currentRemote.items, {outcomes, lastApply: applicationSummary(outcomes)});
           return {category: activeCategory, outcomes, overview};
         }
       }
@@ -768,7 +789,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           reportFailure = undefined;
           throw new RequestError('The sync target or direction changed. Reload settings and try again.');
         }
-        plan = undefined;
+        plans.delete(CATEGORY);
         const here = await local();
         const mode = mayUpload ? await dav.mode() : undefined;
         const published = mayUpload
@@ -787,11 +808,12 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         return remember(items, {...extra, added, updated, outcomes});
       }
       if (input.action === 'apply' || input.action === 'resolve') {
-        if (!plan || plan.id !== input.id || Date.now() - plan.at > PLAN_TTL) throw new RequestError('This plan expired. Preview again.');
+        const activePlan = plans.get(CATEGORY);
+        if (!activePlan || activePlan.id !== input.id || Date.now() - activePlan.at > PLAN_TTL) throw new RequestError('This plan expired. Preview again.');
         if (input.action === 'resolve') {
-          const item = plan.items.find(candidate => candidate.name === input.name && candidate.kind === 'conflict');
+          const item = activePlan.items.find(candidate => candidate.name === input.name && candidate.kind === 'conflict');
           if (!item || !((input.choice === 'local' && item.canPublishLocal) || (input.choice === 'remote' && item.canApplyRemote))) throw new RequestError('This conflict choice is not available.');
-          plan = undefined;
+          plans.delete(CATEGORY);
           const here = await local();
           if (input.choice === 'local') {
             const mode = await dav.mode();
@@ -816,9 +838,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         }
         if (!Array.isArray(input.selected) || !input.selected.length || input.selected.some(id => typeof id !== 'string')) throw new RequestError('Select at least one change.');
         const selected = new Set(input.selected);
-        const chosen = plan.items.filter(item => selected.has(item.id) && item.selectable);
+        const chosen = activePlan.items.filter(item => selected.has(item.id) && item.selectable);
         if (chosen.length !== selected.size) throw new RequestError('This plan does not contain all the selected changes.');
-        plan = undefined;
+        plans.delete(CATEGORY);
         const [here, there] = await Promise.all([local(), dav.read()]);
         for (const item of chosen) freshAgainst(item, here, there.entries);
         const outcomes = await applyItems(chosen);
@@ -973,11 +995,10 @@ export function apply(ctx) {
   });
   ctx.effect(() => ctx.tools.register({
     name: 'dsh_plugin_sync',
-    description: 'Synchronize this machine\'s DeepSeek Harness plugin inventory over WebDAV or Git. ' +
-      'Actions: status, configure, direction, test, preview, sync, apply, resolve, backups, backup_create, backup_delete, restore. No action uninstalls or downgrades. ' +
+    description: 'Synchronize and back up this machine\'s DeepSeek Harness plugins, settings, models, MCP servers, and skills over WebDAV or Git. ' +
+      'Actions: status, configure, automation, direction, test, preview, sync, apply, resolve, backups, backup_create, backup_delete, restore. ' +
       'Sync and remote backups are independent: backup_create creates snapshots under backup/<category>/. ' +
-      'backups lists the remote snapshots; restore reinstalls the plugins recorded in one of them. ' +
-      'sync respects the saved direction; it installs missing bundles only when downloads are allowed and autoApply is on. ' +
+      'sync respects each module\'s saved direction; local removals are only applied on sync when autoRemove is enabled. ' +
       'apply uses selected plan items. resolve uses the side the user explicitly chose for a named conflict.',
     parameters: {
       type: 'object',
@@ -985,9 +1006,14 @@ export function apply(ctx) {
         action: {type: 'string', enum: ['status', 'configure', 'automation', 'direction', 'test', 'preview', 'sync', 'apply', 'resolve', 'backups', 'backup_create', 'backup_delete', 'restore'], description: 'Operation to run.'},
         syncEnabled: {type: 'boolean', description: 'automation: enable or disable sync.'},
         backupEnabled: {type: 'boolean', description: 'automation: enable or disable remote backups.'},
-        autoRemove: {type: 'boolean', description: 'automation: uninstall local plugins removed from the remote during sync.'},
+        autoRemove: {type: 'boolean', description: 'automation: remove local items deleted on remote during sync.'},
+        syncMode: {type: 'string', enum: ['off', 'interval', 'daily'], description: 'automation: sync schedule mode.'},
         syncIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic sync interval in minutes (0 = manual only).'},
+        syncTime: {type: 'string', description: 'automation: daily sync clock time (HH:MM).'},
+        backupMode: {type: 'string', enum: ['off', 'interval', 'daily', 'weekly'], description: 'automation: remote backup schedule mode.'},
         backupIntervalMinutes: {type: 'integer', minimum: 0, maximum: 10080, description: 'automation: periodic remote backup interval in minutes (0 = manual only).'},
+        backupTime: {type: 'string', description: 'automation: daily/weekly backup clock time (HH:MM).'},
+        backupWeekday: {type: 'integer', minimum: 0, maximum: 6, description: 'automation: weekly backup day of week (0 = Sunday .. 6 = Saturday).'},
         direction: {type: 'string', enum: ['upload', 'download', 'both', 'off'], description: 'direction: sync rule for the current target.'},
         transport: {type: 'string', enum: ['webdav', 'git'], description: 'configure: transport to activate.'},
         git: {type: 'object', required: ['repo'], additionalProperties: false, properties: {
@@ -999,15 +1025,14 @@ export function apply(ctx) {
         url: {type: 'string', description: 'configure: complete WebDAV collection URL, for example https://host/dav/root/dir/; equivalent to address + dir.'},
         username: {type: 'string', description: 'configure: WebDAV user name.'},
         password: {type: 'string', description: 'configure: WebDAV password. It is stored in the DSH credential store, never in the remote list; omit it to keep the saved one.'},
-        retention: {type: 'integer', minimum: 0, maximum: 50, description: 'configure: remote backups to keep, 0-50; the current list is not counted.'},
-        autoApply: {type: 'boolean', description: 'configure: install missing bundles during sync. Defaults to false.'},
-        name: {type: 'string', description: 'resolve: name of the conflicting plugin.'},
+        retention: {type: 'integer', minimum: 0, maximum: 50, description: 'configure / automation: remote backups to keep, 0-50; the current list is not counted.'},
+        autoApply: {type: 'boolean', description: 'configure / automation: install missing bundles during sync. Defaults to false.'},
+        name: {type: 'string', description: 'resolve: name or id of the conflicting item.'},
         choice: {type: 'string', enum: ['local', 'remote'], description: 'resolve: the side explicitly selected by the user.'},
         selected: {type: 'array', items: {type: 'string'}, description: 'apply: item ids from that plan.'},
         id: {type: 'string', description: 'restore: snapshot id reported by backups; apply or resolve: plan id.'},
-        category: {type: 'string', enum: ['plugins', 'settings', 'models', 'skills', 'mcp'], description: 'backups / backup_create / backup_delete / restore: backup module category. Defaults to plugins.'},
+        category: {type: 'string', enum: ['plugins', 'settings', 'models', 'skills', 'mcp'], description: 'Module category. Defaults to plugins.'},
         ids: {type: 'array', items: {type: 'string'}, description: 'backup_delete: snapshot ids to remove.'},
-        deleteLocal: {type: 'boolean', description: 'backup_delete: also remove matching local snapshots. Defaults to true.'},
       },
       required: ['action'],
       additionalProperties: false,
@@ -1026,8 +1051,13 @@ export function apply(ctx) {
       if (args.action === 'resolve') return operation({action: 'resolve', category: args.category, id: args.id, name: args.name, choice: args.choice});
       if (args.action === 'backups') return operation({action: 'backups', category: args.category});
       if (args.action === 'backup_create') return operation({action: 'backup_create', category: args.category});
-      if (args.action === 'backup_delete') return operation({action: 'backup_delete', category: args.category, ids: args.ids, deleteLocal: args.deleteLocal});
-      if (args.action === 'automation') return operation({action: 'automation', syncEnabled: args.syncEnabled, backupEnabled: args.backupEnabled, autoRemove: args.autoRemove, syncIntervalMinutes: args.syncIntervalMinutes, backupIntervalMinutes: args.backupIntervalMinutes});
+      if (args.action === 'backup_delete') return operation({action: 'backup_delete', category: args.category, ids: args.ids});
+      if (args.action === 'automation') return operation({
+        action: 'automation', syncEnabled: args.syncEnabled, backupEnabled: args.backupEnabled, autoRemove: args.autoRemove,
+        syncMode: args.syncMode, syncIntervalMinutes: args.syncIntervalMinutes, syncTime: args.syncTime,
+        backupMode: args.backupMode, backupIntervalMinutes: args.backupIntervalMinutes, backupTime: args.backupTime,
+        backupWeekday: args.backupWeekday, retention: args.retention, autoApply: args.autoApply,
+      });
       if (args.action === 'restore') return operation({action: 'restore', category: args.category, id: args.id});
       return operation({action: args.action, category: args.category, direction: args.direction});
     },

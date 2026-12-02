@@ -714,7 +714,6 @@ window.__ModuleLoader__.load({
       const [message, setMessage] = useState('');
       const [error, setError] = useState('');
       const [noticePage, setNoticePage] = useState(null);
-      const [backupModalOpen, setBackupModalOpen] = useState(false);
       const [backupCategory, setBackupCategory] = useState('plugins');
       const [selectedBackups, setSelectedBackups] = useState(() => new Set());
       const [modOverviews, setModOverviews] = useState({});
@@ -847,14 +846,6 @@ window.__ModuleLoader__.load({
         void run('backups', signal => refreshBackups(signal, category));
       }
 
-      function openBackupModal(category = 'plugins') {
-        if (!configured || dirty) return;
-        setBackupCategory(category);
-        setSelectedBackups(new Set());
-        setBackupModalOpen(true);
-        loadBackups(category);
-      }
-
       function createBackupNow() {
         if (blocked) return;
         void run('backup_create', async signal => {
@@ -911,8 +902,8 @@ window.__ModuleLoader__.load({
       }
 
       const lastSilentAt = useRef(0);
-      const silentState = useRef({dirty: false, configured: false, backupModalOpen: false, backupCategory: 'plugins'});
-      silentState.current = {dirty, configured, backupModalOpen, backupCategory};
+      const silentState = useRef({dirty: false, configured: false, page: 'sync', backupCategory: 'plugins'});
+      silentState.current = {dirty, configured, page, backupCategory};
 
       useEffect(() => {
         void load();
@@ -924,7 +915,7 @@ window.__ModuleLoader__.load({
           void request('status', {}).then(value => {
             if (active.current || silentState.current.dirty) return;
             applySettings(value);
-            if ((silentState.current.backupModalOpen || page === 'backup') && configuredOf(value)) {
+            if (silentState.current.page === 'backup' && configuredOf(value)) {
               void refreshBackups(undefined, silentState.current.backupCategory);
             }
           }).catch(() => {});
@@ -1157,49 +1148,6 @@ window.__ModuleLoader__.load({
             h(Table, {label: 'conflicts', columns: ['name', 'local', 'remote', 'baseline', 'action'], t, rows: conflictRows})));
       }
 
-      function pluginCard() {
-        const kind = state;
-        const attempt = overview?.lastAttempt;
-        const failReason = kind === 'failed' ? (attempt?.error || t('failed')) : '';
-        const meta = Number.isFinite(overview?.localCount) && Number.isFinite(overview?.remoteCount)
-          ? t('meta_plugins').replace('{local}', String(overview.localCount)).replace('{remote}', String(overview.remoteCount))
-          : t('scope_plugins_detail');
-        return h('section', {className: `kds-module${kind === 'failed' ? ' kds-failed' : ''}`, 'aria-labelledby': `${id}-plugins`},
-          h('div', {className: 'kds-module-head'},
-            h('div', {className: 'kds-module-title'},
-              h('span', {className: `kds-dot kds-dot-${kind === 'ok' ? 'ok' : kind === 'failed' ? 'failed' : kind === 'pending' ? 'pending' : 'idle'}`, 'aria-hidden': true}),
-              h('h3', {id: `${id}-plugins`}, t('scope_plugins')),
-              configured ? statusBadge(kind) : badge('idle', 'badge_unconfigured'),
-              h('span', {className: 'kds-note'}, meta)),
-            h('div', {className: 'kds-seg', role: 'group', 'aria-label': t('transport')},
-              ...DIRECTIONS.map(item => h('button', {
-                key: item.id, type: 'button',
-                'aria-pressed': direction === item.id,
-                disabled: !!busy || !configured || dirty,
-                onClick: () => changeDirection(item.id),
-              }, t(item.label))))),
-          kind === 'failed' && h('p', {className: 'kds-error'}, t('last_attempt_failed').replace('{error}', failReason)),
-          feedback(),
-          h('div', {className: 'kds-module-foot'},
-            h('span', {className: 'kds-note'}, attempt?.at
-              ? t('last_attempt').replace('{time}', formatDateTime(attempt.at))
-              : t('never_synced')),
-            h('div', {className: 'kds-row'},
-              configured && button('backup_manage', () => openBackupModal('plugins'), blocked, {className: 'kds-ghost'}),
-              configured && h('button', {
-                type: 'button', className: 'kds-ghost', disabled: blocked,
-                onClick: () => (plan ? setPlanOpen(!planOpen) : preview()),
-                'aria-expanded': !!plan && planOpen,
-              }, plan && planOpen ? t('hide_details') : t('show_details')),
-              configured && button(kind === 'failed' ? 'retry' : 'sync', syncNow, blocked, {className: 'kds-primary'}))),
-          plan && planOpen && planView(),
-          outcomes.length > 0 && h('section', {'aria-label': t('outcomes')},
-            h('h4', null, t('outcomes')),
-            h('ul', null, ...outcomes.map((result, index) => h('li', {key: `${result.name}-${index}`},
-              `${result.name} · ${t(result.status === 'applied' ? (result.kind === 'install' ? 'installedStatus' : result.kind === 'uninstall' ? 'uninstalledStatus' : 'appliedStatus') : result.status)}`,
-              result.detail && h('small', null, ` · ${result.detail}`))))));
-      }
-
       function summarizeModSide(side) {
         const hash = String(side.sha256 ?? '').slice(0, 8);
         if (side.files && typeof side.files === 'object') {
@@ -1265,20 +1213,32 @@ window.__ModuleLoader__.load({
       function syncAll() {
         if (blocked) return;
         void run('sync', async signal => {
+          const failures = [];
           if (direction !== 'off') {
-            const pluginRes = await request('sync', {expectedDirection: direction, expectedTarget: targetLabel(saved)}, signal);
-            if (pluginRes?.overview) setOverview(pluginRes.overview);
-            setPlan(pluginRes);
-            setOutcomes(Array.isArray(pluginRes?.outcomes) ? pluginRes.outcomes : []);
+            try {
+              const pluginRes = await request('sync', {expectedDirection: direction, expectedTarget: targetLabel(saved)}, signal);
+              if (pluginRes?.overview) setOverview(pluginRes.overview);
+              setPlan(pluginRes);
+              setOutcomes(Array.isArray(pluginRes?.outcomes) ? pluginRes.outcomes : []);
+            } catch (err) {
+              if (signal.aborted) throw err;
+              failures.push(`${t('scope_plugins')}: ${err instanceof Error ? err.message : t('failed')}`);
+            }
           }
           for (const scope of SCOPES) {
             if (scope.id === 'plugins') continue;
             if ((saved?.modules?.[scope.id]?.direction ?? 'both') === 'off') continue;
-            const res = await request('sync', {category: scope.id}, signal);
-            if (res?.overview) setModOverviews(prev => ({...prev, [scope.id]: res.overview}));
-            setModPlans(prev => ({...prev, [scope.id]: res}));
-            setModOutcomes(prev => ({...prev, [scope.id]: Array.isArray(res?.outcomes) ? res.outcomes : []}));
+            try {
+              const res = await request('sync', {category: scope.id}, signal);
+              if (res?.overview) setModOverviews(prev => ({...prev, [scope.id]: res.overview}));
+              setModPlans(prev => ({...prev, [scope.id]: res}));
+              setModOutcomes(prev => ({...prev, [scope.id]: Array.isArray(res?.outcomes) ? res.outcomes : []}));
+            } catch (err) {
+              if (signal.aborted) throw err;
+              failures.push(`${t(`scope_${scope.id}`)}: ${err instanceof Error ? err.message : t('failed')}`);
+            }
           }
+          if (failures.length > 0) throw new Error(failures.join(' · '));
         }, 'sync_all_done');
       }
 
@@ -1367,56 +1327,6 @@ window.__ModuleLoader__.load({
             h(Table, {label: `${category}-conflicts`, columns: ['item_col', 'local', 'remote', 'baseline', 'action'], t, rows: conflictRows})));
       }
 
-      function reservedCards() {
-        return h('div', {className: 'kds-reserved-list', style: {display: 'grid', gap: 12}},
-          ...SCOPES.filter(scope => scope.id !== 'plugins').map(scope => {
-            const cat = scope.id;
-            const modSaved = saved?.modules?.[cat] ?? {};
-            const modOv = modOverviews[cat] ?? modSaved.overview ?? null;
-            const modDir = modSaved.direction ?? 'both';
-            const kind = stateOf(configured ? {direction: modDir} : null, modOv);
-            const attempt = modOv?.lastAttempt;
-            const curPlan = modPlans[cat];
-            const isOpen = !!modOpen[cat];
-            const curOutcomes = modOutcomes[cat] ?? [];
-            const meta = Number.isFinite(modOv?.localCount) && Number.isFinite(modOv?.remoteCount)
-              ? t('meta_items').replace('{local}', String(modOv.localCount)).replace('{remote}', String(modOv.remoteCount))
-              : t(`scope_${cat}_detail`);
-            return h('section', {className: `kds-module${kind === 'failed' ? ' kds-failed' : ''}`, key: cat, 'aria-labelledby': `${id}-${cat}`},
-              h('div', {className: 'kds-module-head'},
-                h('div', {className: 'kds-module-title'},
-                  h('span', {className: `kds-dot kds-dot-${kind === 'ok' ? 'ok' : kind === 'failed' ? 'failed' : kind === 'pending' ? 'pending' : 'idle'}`, 'aria-hidden': true}),
-                  h('h3', {id: `${id}-${cat}`}, t(`scope_${cat}`)),
-                  configured ? statusBadge(kind) : badge('idle', 'badge_unconfigured'),
-                  h('span', {className: 'kds-note'}, meta)),
-                h('div', {className: 'kds-seg', role: 'group', 'aria-label': t(`scope_${cat}`)},
-                  ...DIRECTIONS.map(item => h('button', {
-                    key: item.id, type: 'button',
-                    'aria-pressed': modDir === item.id,
-                    disabled: !!busy || !configured || dirty,
-                    onClick: () => changeModuleDirection(cat, item.id),
-                  }, t(item.label))))),
-              h('div', {className: 'kds-module-foot'},
-                h('span', {className: 'kds-note'}, attempt?.at
-                  ? t('last_attempt').replace('{time}', formatDateTime(attempt.at))
-                  : t('never_synced')),
-                h('div', {className: 'kds-row'},
-                  configured && button('backup_manage', () => openBackupModal(cat), blocked, {className: 'kds-ghost'}),
-                  configured && h('button', {
-                    type: 'button', className: 'kds-ghost', disabled: blocked,
-                    onClick: () => (curPlan ? setModOpen(prev => ({...prev, [cat]: !prev[cat]})) : previewModule(cat)),
-                    'aria-expanded': !!curPlan && isOpen,
-                  }, curPlan && isOpen ? t('hide_details') : t('show_details')),
-                  configured && button(kind === 'failed' ? 'retry' : 'sync', () => syncModule(cat), blocked, {className: 'kds-primary'}))),
-              curPlan && isOpen && modulePlanView(cat, curPlan),
-              curOutcomes.length > 0 && h('section', {'aria-label': t('outcomes')},
-                h('h4', null, t('outcomes')),
-                h('ul', null, ...curOutcomes.map((result, idx) => h('li', {key: `${result.name}-${idx}`},
-                  `${result.name} · ${t(result.status === 'applied' ? 'appliedStatus' : result.status)}`,
-                  result.detail && h('small', null, ` · ${result.detail}`))))));
-          }));
-      }
-
       function restore(snapshotId, displayName) {
         if (blocked) return;
         const msg = backupCategory === 'plugins'
@@ -1463,105 +1373,6 @@ window.__ModuleLoader__.load({
             location: found ? (localSet.has(snapshotId) ? 'both' : 'remote') : 'local',
           };
         });
-      }
-
-      function backupModal() {
-        if (!backupModalOpen) return null;
-        const items = normalizeBackupItems();
-        const allSelected = items.length > 0 && items.every(item => selectedBackups.has(item.id));
-        const toggleAll = checked => {
-          setSelectedBackups(checked ? new Set(items.map(item => item.id)) : new Set());
-        };
-        const toggleOne = (snapshotId, checked) => {
-          setSelectedBackups(previous => {
-            const next = new Set(previous);
-            if (checked) next.add(snapshotId); else next.delete(snapshotId);
-            return next;
-          });
-        };
-        const rows = items.map(item => h('tr', {key: item.id},
-          h('td', null, h('input', {
-            type: 'checkbox',
-            checked: selectedBackups.has(item.id),
-            disabled: !!busy,
-            'aria-label': t('backup_select_one').replace('{name}', item.name),
-            onChange: event => toggleOne(item.id, event.target.checked),
-          })),
-          h('td', null, h('div', {className: 'kds-cell-name'},
-            h('span', {className: 'kds-filename', title: item.name}, item.name),
-            false)),
-          h('td', {className: 'kds-nowrap'}, formatDateTime(item.createdAt, item.id)),
-          h('td', {className: 'kds-nowrap'}, formatBytes(item.totalBytes)),
-          h('td', null, h('div', {className: 'kds-row'},
-            h('button', {
-              type: 'button', className: 'kds-link-btn', disabled: blocked,
-              onClick: () => restore(item.id, item.name),
-            }, t('restore')),
-            h('button', {
-              type: 'button', className: 'kds-link-btn kds-link-danger', disabled: blocked,
-              onClick: () => deleteBackups([item.id], item.name),
-            }, t('backup_delete'))))));
-        return h('div', {
-          className: 'kds-modal-backdrop',
-          role: 'dialog',
-          'aria-modal': 'true',
-          'aria-labelledby': `${id}-backup-modal-title`,
-          onClick: event => { if (event.target === event.currentTarget && !busy) setBackupModalOpen(false); },
-        },
-          h('div', {className: 'kds-modal'},
-            h('div', {className: 'kds-modal-head'},
-              h('h3', {id: `${id}-backup-modal-title`}, t('backup_manager_title')),
-              h('button', {
-                type: 'button', className: 'kds-modal-close', disabled: !!busy,
-                'aria-label': t('close'),
-                onClick: () => setBackupModalOpen(false),
-              }, '×')),
-            h('div', {className: 'kds-tabs', role: 'tablist'},
-              ...SCOPES.map(scope => h('button', {
-                key: scope.id, type: 'button', className: 'kds-tab',
-                'aria-pressed': backupCategory === scope.id,
-                disabled: !scope.enabled || !!busy,
-                title: scope.enabled ? t(`scope_${scope.id}`) : t('badge_reserved'),
-                onClick: () => {
-                  setBackupCategory(scope.id);
-                  setSelectedBackups(new Set());
-                  loadBackups(scope.id);
-                },
-              }, t(`scope_${scope.id}`)))),
-            h('div', {className: 'kds-modal-body'},
-              h('p', {className: 'kds-note'}, t('backup_note').replace('{retention}', String(saved?.retention ?? 10))),
-              backups?.error && h('p', {className: 'kds-error'}, t('backup_remote_failed').replace('{error}',
-                backups.error.startsWith('requestFailed|')
-                  ? `${t('requestFailed')} (${backups.error.split('|')[1]})`
-                  : backups.error)),
-              rows.length > 0
-                ? h('div', {className: 'kds-table'},
-                  h('table', {'aria-label': t('backup_manager_title')},
-                    h('thead', null, h('tr', null,
-                      h('th', null, h('input', {
-                        type: 'checkbox', checked: allSelected, disabled: !!busy,
-                        'aria-label': t('backup_select_all'),
-                        onChange: event => toggleAll(event.target.checked),
-                      })),
-                      h('th', null, t('backup_filename')),
-                      h('th', null, t('backup_modified')),
-                      h('th', null, t('backup_size')),
-                      h('th', null, t('backup_actions')))),
-                    h('tbody', null, ...rows)))
-                : h('p', {className: 'kds-note'}, backups?.error ? t('backup_unavailable') : t('backup_empty'))),
-            h('div', {className: 'kds-modal-foot'},
-              h('button', {
-                type: 'button', disabled: blocked || !backupEnabled || Number(saved?.retention ?? 0) <= 0, onClick: createBackupNow,
-              }, t('backup_now')),
-              h('div', {className: 'kds-row'},
-                h('button', {
-                  type: 'button', disabled: !!busy || dirty, onClick: () => loadBackups(backupCategory),
-                }, t('backup_refresh')),
-                h('button', {
-                  type: 'button', className: 'kds-danger',
-                  disabled: blocked || selectedBackups.size === 0,
-                  onClick: () => deleteBackups([...selectedBackups]),
-                }, t('backup_delete_selected').replace('{count}', String(selectedBackups.size)))))));
       }
 
       function shortTime(iso) {

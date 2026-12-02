@@ -107,7 +107,7 @@ flush('configured sync page');
 
 render({0: 'backup', 1: settings, 2: draft, 8: {category: 'plugins', items: [
   {id: '20260101-000000', name: 'dsh-plugins.20260101-000000', createdAt: '2026-01-01T00:00:00.000Z', totalBytes: 1024, fileCount: 1, location: 'remote'},
-], snapshots: []}, 9: '', 12: null, 13: false, 14: 'plugins', 15: new Set(['20260101-000000'])});
+], snapshots: []}, 9: '', 12: null, 13: 'plugins', 14: new Set(['20260101-000000'])});
 if (!calls.some(node => node.type === 'button' && node.props.children[0] === 'restore')) throw new Error('the backup tab rendered no restore action');
 if (!calls.some(node => node.type === 'button' && node.props.children[0] === 'backup_delete')) throw new Error('the backup tab rendered no delete action');
 flush('backup tab');
