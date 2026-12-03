@@ -94,7 +94,7 @@ window.__ModuleLoader__.load({
       footer_secret_hint: 'API keys stay in the local credential store and are never synced.',
       direction_saved: 'Direction saved.',
       scope_plugins: 'Plugins',
-      scope_plugins_detail: 'Installation source, exact version and enablement',
+      scope_plugins_detail: 'Installed plugins and enablement',
       scope_settings: 'DSH settings',
       scope_settings_detail: 'Built-in DSH preferences',
       scope_models: 'Model configuration',
@@ -291,7 +291,7 @@ window.__ModuleLoader__.load({
       footer_secret_hint: 'API 密钥保留在本地凭据库，不参与同步',
       direction_saved: '方向已保存。',
       scope_plugins: '插件',
-      scope_plugins_detail: '安装来源、确切版本和启用状态',
+      scope_plugins_detail: '插件清单与启用状态',
       scope_settings: 'DSH 设置',
       scope_settings_detail: 'DSH 自带偏好',
       scope_models: '模型配置',
@@ -587,7 +587,7 @@ window.__ModuleLoader__.load({
       const parts = [];
       if (side.version) parts.push(side.version);
       if (typeof side.enabled === 'boolean') parts.push(t(side.enabled ? 'on' : 'off'));
-      if (side.spec) parts.push(side.spec);
+      if (side.spec && side.spec !== `${side.name}@${side.version}`) parts.push(side.spec);
       return parts.length ? parts.join(' · ') : t('nothing');
     }
 

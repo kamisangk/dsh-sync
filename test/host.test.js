@@ -230,26 +230,30 @@ test('a remembered baseline survives service restart and separates publish from 
   await save();
   await op({action: 'preview'});
   const restarted = start();
-  state.bundles[0].version = '2.0.0';
+  // Local enablement toggle -> local-update -> published
+  state.bundles[0].enabled = false;
   assert.equal((await restarted({action: 'preview'})).items[0].kind, 'local-update');
   const published = await restarted({action: 'sync'});
   assert.equal(published.updated, 1);
-  assert.equal(published.historyCount, 1);
   assert.equal(published.overview.lastSync.updated, 1);
-  assert.equal(remote[0].version, '2.0.0');
-  state.bundles[0].version = '4.0.0';
-  remote[0] = {...remote[0], version: '3.0.0', spec: 'alpha@3.0.0'};
+  assert.equal(remote[0].enabled, false);
+  // Remote deleted while local toggled back to enabled -> remote-deleted conflict
+  state.bundles[0].enabled = true;
+  remote.length = 0;
   const {id, items, overview} = await restarted({action: 'sync'});
   assert.equal(overview.conflictCount, 1);
-  assert.equal(items[0].baseline.version, '2.0.0');
-  assert.equal(remote[0].version, '3.0.0');
-  remote[0] = {...remote[0], enabled: false};
+  assert.equal(items[0].reason, 'remote-deleted');
+  assert.equal(items[0].baseline.enabled, false);
+  // Drift before resolve must reject
+  remote.push({name: 'alpha', version: '1.0.0', spec: 'alpha@1.0.0', enabled: false});
   await assert.rejects(restarted({action: 'resolve', id, name: 'alpha', choice: 'local'}), /changed/);
+  // Re-establish clean conflict and resolve choice='local'
+  remote.length = 0;
   const refreshed = await restarted({action: 'preview'});
   const resolved = await restarted({action: 'resolve', id: refreshed.id, name: 'alpha', choice: 'local'});
-  assert.equal(resolved.updated, 1);
+  assert.equal(resolved.added, 1);
   assert.equal(resolved.overview.conflictCount, 0);
-  assert.equal(remote[0].version, '4.0.0');
+  assert.equal(remote[0].enabled, true);
 });
 
 test('disabling drops the bundle layer and reports the change', async () => {

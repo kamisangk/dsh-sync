@@ -123,45 +123,48 @@ test('equal sides agree silently and establish the baseline', () => {
   assert.deepEqual(result.nextEntries, [entry('alpha')]);
 });
 
-test('a remote-only change offers the remote side and keeps the old baseline', () => {
-  const result = planReconciliation(localOf(bundle('alpha')), [entry('alpha', '1.1.0')], [entry('alpha')]);
+test('same plugin with different versions and same enablement is ignored and silently refreshes newer remote version', () => {
+  // Local newer (0.90.0) vs remote (0.88.0), both enabled -> zero diff items, remote bumped silently to 0.90.0
+  const localNewer = planReconciliation(localOf(bundle('dsh-context', '0.90.0', true)), [entry('dsh-context', '0.88.0', true)], [entry('dsh-context', '0.87.2', true)]);
+  assert.deepEqual(localNewer.items, []);
+  assert.deepEqual(localNewer.nextEntries, [entry('dsh-context', '0.90.0', true)]);
+  assert.deepEqual(localNewer.baseline, [entry('dsh-context', '0.90.0', true)]);
+
+  // Remote newer (0.90.0) vs local (0.88.0), both enabled -> zero diff items, remote stays at 0.90.0
+  const remoteNewer = planReconciliation(localOf(bundle('dsh-context', '0.88.0', true)), [entry('dsh-context', '0.90.0', true)], [entry('dsh-context', '0.87.2', true)]);
+  assert.deepEqual(remoteNewer.items, []);
+  assert.deepEqual(remoteNewer.nextEntries, [entry('dsh-context', '0.90.0', true)]);
+  assert.deepEqual(remoteNewer.baseline, [entry('dsh-context', '0.88.0', true)]);
+});
+
+test('a remote-only enablement change offers enable/disable and keeps the old baseline', () => {
+  const result = planReconciliation(localOf(bundle('alpha', '1.0.0', true)), [entry('alpha', '1.1.0', false)], [entry('alpha', '1.0.0', true)]);
   const [item] = result.items;
   assert.deepEqual([item.kind, item.selectable, item.selected, item.canApplyRemote, item.remoteKind],
-    ['upgrade', true, false, true, 'upgrade']);
-  assert.deepEqual(result.nextEntries, [entry('alpha', '1.1.0')], 'the local row is not written');
-  assert.deepEqual(result.baseline, [entry('alpha')], 'the baseline waits until the sides agree');
+    ['disable', true, false, true, 'disable']);
+  assert.deepEqual(result.nextEntries, [entry('alpha', '1.1.0', false)], 'the local row is not written');
+  assert.deepEqual(result.baseline, [entry('alpha', '1.0.0', true)], 'the baseline waits until the sides agree');
 });
 
-test('a local-only change is published, and the baseline waits for that write', () => {
-  const result = planReconciliation(localOf(bundle('alpha', '1.1.0')), [entry('alpha')], [entry('alpha')]);
+test('a local-only enablement change is published without downgrading a newer remote version', () => {
+  const result = planReconciliation(localOf(bundle('alpha', '1.0.0', false)), [entry('alpha', '1.2.0', true)], [entry('alpha', '1.0.0', true)]);
   assert.deepEqual(result.items.map(item => [item.kind, item.canPublishLocal]), [['local-update', true]]);
-  assert.deepEqual(result.items[0].remote, entry('alpha'), 'the pending remote value stays visible');
-  assert.deepEqual(result.nextEntries, [entry('alpha', '1.1.0')]);
-  assert.deepEqual(result.baseline, [entry('alpha')], 'the baseline advances only after the write succeeds');
+  assert.deepEqual(result.nextEntries, [entry('alpha', '1.2.0', false)]);
+  assert.deepEqual(result.baseline, [entry('alpha', '1.0.0', true)]);
 });
 
-test('divergence is a conflict that names the side worth taking', () => {
-  const localNewer = planReconciliation(localOf(bundle('alpha', '2.0.0')), [entry('alpha', '1.5.0')], [entry('alpha')]);
-  assert.deepEqual(localNewer.items.map(item => [item.kind, item.canPublishLocal, item.canApplyRemote, item.reason]),
-    [['conflict', true, false, 'divergent']]);
-
-  const remoteNewer = planReconciliation(localOf(bundle('alpha', '1.1.0')), [entry('alpha', '2.0.0')], [entry('alpha')]);
-  assert.deepEqual(remoteNewer.items.map(item => [item.kind, item.canPublishLocal, item.canApplyRemote, item.remoteKind, item.reason]),
-    [['conflict', false, true, 'upgrade', 'divergent']]);
-  assert.deepEqual(remoteNewer.baseline, [entry('alpha')]);
-});
-
-test('an unbased mismatch is a conflict instead of a guess, and never writes', () => {
-  const result = planReconciliation(localOf(bundle('alpha', '1.0.0')), [entry('alpha', '1.1.0')], []);
+test('an unbased enablement mismatch is a conflict instead of a guess, and never writes', () => {
+  const result = planReconciliation(localOf(bundle('alpha', '1.0.0', true)), [entry('alpha', '1.1.0', false)], []);
   const [item] = result.items;
   assert.deepEqual([item.kind, item.canPublishLocal, item.canApplyRemote, item.remoteKind, item.reason],
-    ['conflict', false, true, 'upgrade', 'no-baseline']);
-  assert.deepEqual(result.nextEntries, [entry('alpha', '1.1.0')]);
+    ['conflict', true, true, 'disable', 'no-baseline']);
+  assert.deepEqual(result.nextEntries, [entry('alpha', '1.1.0', false)]);
   assert.deepEqual(result.baseline, [], 'a differing pair infers no baseline');
 });
 
-test('a remote-side change that cannot be applied is manual, not a conflict', () => {
-  const result = planReconciliation(localOf(bundle('alpha')), [gitEntry('alpha')], [entry('alpha')]);
+test('a remote enablement change on a non-portable local plugin is manual, not a conflict', () => {
+  const local = localOf(bundle('alpha', '1.0.0', true, 'link:D:/dev/alpha'));
+  const result = planReconciliation(local, [entry('alpha', '1.0.0', false)], [entry('alpha', '1.0.0', true)]);
   assert.deepEqual(result.items.map(item => [item.kind, item.canPublishLocal, item.canApplyRemote, item.reason]),
     [['manual', false, false, 'remote-change-not-applicable']]);
 });
@@ -191,11 +194,11 @@ test('rows this machine does not own are preserved byte for byte', () => {
   assert.deepEqual(result.baseline, [entry('alpha')]);
 });
 
-test('a conflict keeps the baseline that produced it', () => {
-  const base = entry('alpha', '1.0.0');
-  const result = planReconciliation(localOf(bundle('alpha', '2.0.0')), [entry('alpha', '1.5.0')], [base]);
+test('a delete-vs-edit conflict keeps the baseline that produced it', () => {
+  const base = entry('alpha', '1.0.0', true);
+  const result = planReconciliation(localOf(bundle('alpha', '2.0.0', false)), [], [base]);
   const [conflict] = result.items;
-  assert.deepEqual([conflict.kind, conflict.baseline], ['conflict', base]);
+  assert.deepEqual([conflict.kind, conflict.reason, conflict.baseline], ['conflict', 'remote-deleted', base]);
 });
 
 // ---------------------------------------------------------------- update()
