@@ -311,7 +311,7 @@ window.__ModuleLoader__.load({
       webdav_username: '用户名',
       webdav_password: '密码',
       retention: '远端备份保留数量',
-      auto_apply: '自动补装',
+      auto_apply: '同步安装',
       auto_apply_hint: '同步时自动安装本机缺失的插件',
       auto_remove: '同步删除',
       auto_remove_hint: '同步时移除远端已删除的本机插件与配置项',
