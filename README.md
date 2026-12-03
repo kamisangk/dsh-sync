@@ -21,7 +21,7 @@ DSH-SYNC 是 DeepSeek Harness 的多机同步与远端备份插件：通过 WebD
   - **基线追踪删除**：配合「同步安装」与「同步删除」开关按需同步新增与卸载；远端清空/重置时自动重传本机数据、绝不误清本机，并内置全量误删拦截保护。
 - **独立三标签工作台**：
   - **同步**：支持单模块选择「双向同步 / 仅上传 / 仅下载 / 不启用」，支持一键「全部同步」与定时同步（间隔 / 每天定时）。
-  - **备份**：与同步完全解耦、互不影响；纯远端存储于 `backup/<模块>/<YYYYMMDD-HHMMSS>/`，支持保留份数配置、手动备份、定时备份（间隔 / 每天 / 每周）、恢复（恢复前自动留安全快照）及批量删除。
+  - **备份**：与同步完全解耦、互不影响；纯远端存储于 `backup/<主机名>/<模块>/<YYYYMMDD-HHMMSS>/`，支持保留份数配置、手动备份、定时备份（间隔 / 每天 / 每周）、恢复（恢复前自动留安全快照）及批量删除。
   - **连接**：支持 WebDAV（强 ETag 条件写入 + Lock/弱 ETag 兼容，如 TeraCLOUD）与 Git（HTTPS 令牌 / SSH，支持并发推送自动重试）。
 - **Agent 工具**：注册 `dsh_plugin_sync` 工具，与设置界面共用同一套状态与校验逻辑。
 
@@ -36,7 +36,7 @@ DSH-SYNC 是 DeepSeek Harness 的多机同步与远端备份插件：通过 WebD
 ## 远端目录结构
 
 - 同步清单：`dsh-sync.json`（插件）、`dsh-sync-settings.json`、`dsh-sync-models.json`、`dsh-sync-mcp.json`、`dsh-sync-skills.json`
-- 远端备份：`backup/<模块>/<YYYYMMDD-HHMMSS>/` 与同目录 `index.json`
+- 远端备份：`backup/<主机名>/<模块>/<YYYYMMDD-HHMMSS>/` 与同目录 `index.json`
 
 ## 开发
 

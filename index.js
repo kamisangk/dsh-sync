@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { createDav, DavError } from './lib/core.js';
-import { CATEGORY, SNAPSHOT_ID, assertCategory, collectPluginFiles, describeSnapshot, parsePluginList, restoreItems, snapshotId, snapshotName } from './lib/backup.js';
+import { CATEGORY, SNAPSHOT_ID, assertCategory, assertHost, collectPluginFiles, describeSnapshot, parsePluginList, restoreItems, sanitizeHost, snapshotId, snapshotName } from './lib/backup.js';
 import { MODULE_CATEGORIES, applyModuleItems, collectModuleData, parseModuleSnapshotItems, reconcileModule } from './lib/modules.js';
 import { createGit, GitError } from './lib/git.js';
 import { planReconciliation } from './lib/reconcile.js';
@@ -74,7 +75,7 @@ export function composeWebdavUrl(address, dir) {
   return path.startsWith('/') ? `${base}${path}` : `${base}/${path}`;
 }
 
-function publicSettings(settings, state) {
+function publicSettings(settings, state, host = '') {
   const {password, git: {token, autoApply: gitAutoApply, ...git}, ...rest} = settings;
   const modules = {};
   for (const cat of MODULE_CATEGORIES) {
@@ -83,6 +84,7 @@ function publicSettings(settings, state) {
   }
   return {...rest, git: {...git, autoApply: gitAutoApply, tokenSet: !!token}, passwordSet: !!password,
     webdavAutoApply: rest.autoApply, autoApply: rest.transport === 'git' ? gitAutoApply : rest.autoApply,
+    ...(host ? {host} : {}),
     direction: state.direction ?? 'both', overview: state.overview, modules};
 }
 
@@ -98,6 +100,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
   };
   // Tests hand over an isolated profile directory; the Host always leaves `paths` empty.
   const profileDir = () => paths.profileDir ?? process.env.DSH_PROFILE_DIR ?? process.env.DSH_PROFILE ?? process.cwd();
+  const localHost = sanitizeHost(paths.host ?? hostname());
   const local = async () => inventory(await manager.listBundles(), await manager.listPlugins());
   const modulePaths = () => ({profileDir: profileDir(), dshHome: paths.dshHome, skillsDir: paths.skillsDir});
   const issuedIds = new Set();
@@ -296,7 +299,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       const attempt = (outcomes, items) => ({at: new Date().toISOString(), direction,
         status: outcomes.some(item => !['applied', 'restart-required'].includes(item.status)) ? 'failed'
           : items.some(item => item.selectable || item.kind === 'conflict' || (mayUpload && ['local-only', 'local-update'].includes(item.kind))) || outcomes.some(item => item.status === 'restart-required') ? 'pending' : 'success'});
-      if (input.action === 'status') return publicSettings(settings, state);
+      if (input.action === 'status') return publicSettings(settings, state, localHost);
       if (input.action === 'direction') {
         if (!DIRECTIONS.includes(input.direction)) throw new RequestError('Invalid sync direction.');
         if (!(settings.transport === 'git' ? settings.git.repo : settings.url)) throw new RequestError('Save a connection first.');
@@ -304,10 +307,10 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         plans.delete(cat);
         if (cat !== CATEGORY) {
           await saveModuleState(cat, {direction: input.direction});
-          return publicSettings(settings, state);
+          return publicSettings(settings, state, localHost);
         }
         await saveState(state.baseline, state.overview, input.direction);
-        return publicSettings(settings, {...state, direction: input.direction});
+        return publicSettings(settings, {...state, direction: input.direction}, localHost);
       }
       if (input.action === 'automation') {
         const cur = settings.automation ?? AUTO_DEFAULTS;
@@ -381,7 +384,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         await credentials.modifyRecord(AUTO_KEY, () => ({kind: 'grant', payload: nextAuto}));
         const next = {...settings, retention: nextRetention, autoApply: settings.transport === 'webdav' ? nextAutoApply : settings.autoApply, git: nextGit, automation: nextAuto};
         hooks.onSettingsChange?.();
-        return publicSettings(next, state);
+        return publicSettings(next, state, localHost);
       }
       if (input.action === 'save') {
         if (input.transport !== undefined && !['webdav', 'git'].includes(input.transport)) throw new RequestError('Invalid transport.');
@@ -408,7 +411,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           plans.clear();
           const next = {...settings, retention: updated.retention, git: updated, transport: 'git'};
           hooks.onSettingsChange?.();
-          return publicSettings(next, await readState(next));
+          return publicSettings(next, await readState(next), localHost);
         }
         const {url, address, dir, username, password, retention, autoApply} = input;
         const suppliedUrl = typeof url === 'string' ? url.trim() : '';
@@ -448,7 +451,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         plans.clear();
         const next = {...settings, ...updated, transport: 'webdav'};
         hooks.onSettingsChange?.();
-        return publicSettings(next, await readState(next));
+        return publicSettings(next, await readState(next), localHost);
       }
       const isGit = settings.transport === 'git';
       const autoApply = isGit ? settings.git.autoApply : settings.autoApply;
@@ -475,12 +478,28 @@ export function syncService(manager, credentials, connect = createDav, connectGi
       let dav;
       try { dav = isGit ? connectGit(settings.git) : connect(settings); }
       catch (error) { throw new RequestError(error.message); }
-      const buildBackupListing = async category => {
+      const resolveHost = value => {
+        if (value === undefined || value === null) return localHost;
+        if (value === '') return '';
+        try { return assertHost(value); }
+        catch { throw new RequestError('Invalid backup host.'); }
+      };
+      const buildBackupListing = async (category, requestedHost) => {
+        const host = resolveHost(requestedHost);
         const snapshots = [];
         let problem;
-        try { snapshots.push(...(await dav.backupRead(category)).snapshots); } catch (error) {
+        try { snapshots.push(...(await dav.backupRead(category, host)).snapshots); } catch (error) {
           if (!(error instanceof DavError || error instanceof GitError)) throw error;
           problem = error.message;
+        }
+        let remoteHosts = [];
+        if (typeof dav.backupHosts === 'function') {
+          try { remoteHosts = await dav.backupHosts(); } catch { remoteHosts = []; }
+        }
+        const hosts = [localHost, ...remoteHosts.filter(h => h && h !== localHost).sort()];
+        let hasLegacy = host === '' ? snapshots.length > 0 : false;
+        if (!hasLegacy && host !== '' && typeof dav.backupHosts === 'function') {
+          try { hasLegacy = (await dav.backupRead(category, '')).snapshots.length > 0; } catch { hasLegacy = false; }
         }
         const items = snapshots.map(remoteItem => ({
           id: remoteItem.id,
@@ -493,11 +512,11 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           location: 'remote',
           files: remoteItem.files,
         }));
-        return {category, items, snapshots, retention: settings.retention, ...(problem ? {error: problem} : {})};
+        return {category, host, localHost, hosts, hasLegacy, items, snapshots, retention: settings.retention, ...(problem ? {error: problem} : {})};
       };
       if (input.action === 'backups') {
         const category = resolveCategory(input.category);
-        return await buildBackupListing(category);
+        return await buildBackupListing(category, input.host);
       }
       if (input.action === 'backup_create') {
         const category = resolveCategory(input.category);
@@ -516,18 +535,19 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           throw new RequestError(error instanceof Error ? error.message : 'Could not collect configuration for backup.');
         }
         try {
-          await dav.backupWrite(backup.entry, backup.files, settings.retention, category);
+          await dav.backupWrite(backup.entry, backup.files, settings.retention, category, localHost);
         } catch (error) {
           throw new RequestError(error instanceof Error ? error.message : 'Could not upload the remote backup.');
         }
         return {
-          category, id: backup.id, name: backup.entry.name,
+          category, host: localHost, id: backup.id, name: backup.entry.name,
           totalBytes: backup.entry.totalBytes, uploaded: true,
-          listing: await buildBackupListing(category),
+          listing: await buildBackupListing(category, localHost),
         };
       }
       if (input.action === 'backup_delete') {
         const category = resolveCategory(input.category);
+        const host = resolveHost(input.host);
         if (!Array.isArray(input.ids) || input.ids.length === 0 || input.ids.some(id => typeof id !== 'string' || !SNAPSHOT_ID.test(id))) {
           throw new RequestError('Select at least one valid backup id to delete.');
         }
@@ -535,22 +555,23 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         let removed = [];
         if (typeof dav.backupDelete === 'function') {
           try {
-            const outcome = await dav.backupDelete(ids, category);
+            const outcome = await dav.backupDelete(ids, category, host);
             removed = outcome.removed ?? [];
           } catch (error) {
             if (!(error instanceof DavError || error instanceof GitError)) throw error;
             throw new RequestError(error.message);
           }
         }
-        const listing = await buildBackupListing(category);
-        return {category, removed, ...listing};
+        const listing = await buildBackupListing(category, host);
+        return {category, host, removed, ...listing};
       }
       if (input.action === 'restore') {
         const category = resolveCategory(input.category);
+        const host = resolveHost(input.host);
         const id = typeof input.id === 'string' ? input.id : '';
         if (!SNAPSHOT_ID.test(id)) throw new RequestError('Invalid backup id.');
         let files;
-        try { files = await dav.backupFetch(id, category); } catch (error) {
+        try { files = await dav.backupFetch(id, category, host); } catch (error) {
           if (!(error instanceof DavError || error instanceof GitError)) throw error;
           throw new RequestError(error.message);
         }
@@ -562,7 +583,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
           if (settings.retention > 0) {
             try {
               const safety = await buildModuleSnapshot(category, undefined, id);
-              await dav.backupWrite(safety.entry, safety.files, settings.retention, category);
+              await dav.backupWrite(safety.entry, safety.files, settings.retention, category, localHost);
               safetyId = safety.id;
             } catch (error) {
               throw new RequestError(error instanceof Error ? error.message : 'Could not upload pre-restore backup.');
@@ -580,10 +601,10 @@ export function syncService(manager, credentials, connect = createDav, connectGi
             remoteCount: there.items.length,
             conflictCount: summary.items.filter(i => i.kind === 'conflict').length,
             lastApply: applicationSummary(outcomes),
-            lastRestore: {at: new Date().toISOString(), id},
+            lastRestore: {at: new Date().toISOString(), id, ...(host !== localHost ? {host} : {})},
           };
           await saveModuleState(category, {baseline: summary.baseline, overview: nextOverview});
-          return {id, category, outcomes, extra: [], overview: nextOverview, ...(safetyId ? {safety: safetyId} : {})};
+          return {id, category, host, outcomes, extra: [], overview: nextOverview, ...(safetyId ? {safety: safetyId} : {})};
         }
         let desired;
         try { desired = parsePluginList(files['plugins.json'] ?? Buffer.alloc(0)); } catch {
@@ -594,7 +615,7 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         if (settings.retention > 0) {
           try {
             const safety = await buildSnapshot(here.entries, category, id);
-            await dav.backupWrite(safety.entry, safety.files, settings.retention, category);
+            await dav.backupWrite(safety.entry, safety.files, settings.retention, category, localHost);
             safetyId = safety.id;
           } catch (error) {
             throw new RequestError(error instanceof Error ? error.message : 'Could not upload pre-restore backup.');
@@ -605,9 +626,9 @@ export function syncService(manager, credentials, connect = createDav, connectGi
         const there = await dav.read();
         const {overview} = await record(await local(), there, {
           ...state.overview, outcomes, lastApply: applicationSummary(outcomes),
-          lastRestore: {at: new Date().toISOString(), id},
+          lastRestore: {at: new Date().toISOString(), id, ...(host !== localHost ? {host} : {})},
         });
-        return {id, category, outcomes, extra, overview, ...(safetyId ? {safety: safetyId} : {})};
+        return {id, category, host, outcomes, extra, overview, ...(safetyId ? {safety: safetyId} : {})};
       }
       function directional(items) {
         return items.filter(item => item.kind === 'conflict' || item.kind === 'manual' ||
@@ -999,7 +1020,7 @@ export function apply(ctx) {
     name: 'dsh_plugin_sync',
     description: 'Synchronize and back up this machine\'s DeepSeek Harness plugins, settings, models, MCP servers, and skills over WebDAV or Git. ' +
       'Actions: status, configure, automation, direction, test, preview, sync, apply, resolve, backups, backup_create, backup_delete, restore. ' +
-      'Sync and remote backups are independent: backup_create creates snapshots under backup/<category>/. ' +
+      'Sync and remote backups are independent: backup_create creates per-host snapshots under backup/<host>/<category>/. ' +
       'sync respects each module\'s saved direction; local removals are only applied on sync when autoRemove is enabled. ' +
       'apply uses selected plan items. resolve uses the side the user explicitly chose for a named conflict.',
     parameters: {
@@ -1032,6 +1053,7 @@ export function apply(ctx) {
         selected: {type: 'array', items: {type: 'string'}, description: 'apply: item ids from that plan.'},
         id: {type: 'string', description: 'restore: snapshot id reported by backups; apply or resolve: plan id.'},
         category: {type: 'string', enum: ['plugins', 'settings', 'models', 'skills', 'mcp'], description: 'Module category. Defaults to plugins.'},
+        host: {type: 'string', description: 'backups / backup_delete / restore: target backup host name (defaults to this machine; pass empty string "" for legacy un-scoped backups).'},
         ids: {type: 'array', items: {type: 'string'}, description: 'backup_delete: snapshot ids to remove.'},
       },
       required: ['action'],
@@ -1049,16 +1071,16 @@ export function apply(ctx) {
       }
       if (args.action === 'apply') return operation({action: 'apply', category: args.category, id: args.id, selected: args.selected});
       if (args.action === 'resolve') return operation({action: 'resolve', category: args.category, id: args.id, name: args.name, choice: args.choice});
-      if (args.action === 'backups') return operation({action: 'backups', category: args.category});
+      if (args.action === 'backups') return operation({action: 'backups', category: args.category, host: args.host});
       if (args.action === 'backup_create') return operation({action: 'backup_create', category: args.category});
-      if (args.action === 'backup_delete') return operation({action: 'backup_delete', category: args.category, ids: args.ids});
+      if (args.action === 'backup_delete') return operation({action: 'backup_delete', category: args.category, host: args.host, ids: args.ids});
       if (args.action === 'automation') return operation({
         action: 'automation', autoRemove: args.autoRemove,
         syncMode: args.syncMode, syncIntervalMinutes: args.syncIntervalMinutes, syncTime: args.syncTime,
         backupMode: args.backupMode, backupIntervalMinutes: args.backupIntervalMinutes, backupTime: args.backupTime,
         backupWeekday: args.backupWeekday, retention: args.retention, autoApply: args.autoApply,
       });
-      if (args.action === 'restore') return operation({action: 'restore', category: args.category, id: args.id});
+      if (args.action === 'restore') return operation({action: 'restore', category: args.category, host: args.host, id: args.id});
       return operation({action: args.action, category: args.category, direction: args.direction});
     },
   }));

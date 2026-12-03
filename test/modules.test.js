@@ -564,3 +564,108 @@ test('concurrent Git module syncs retry rejected non-fast-forward pushes and kee
 
   await rm(root, { recursive: true, force: true });
 });
+
+test('multi-host Git backups isolate per-host folders, support cross-host restore, and read legacy backups', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sync-multihost-'));
+  const bare = join(root, 'remote.git');
+  await mkdir(bare, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bare]);
+
+  const profileA = join(root, 'cirno', 'profiles', 'default');
+  const profileB = join(root, 'laptop', 'profiles', 'default');
+  const skillsA = join(root, 'cirno', 'skills');
+  const skillsB = join(root, 'laptop', 'skills');
+  await mkdir(profileA, { recursive: true });
+  await mkdir(profileB, { recursive: true });
+  await mkdir(skillsA, { recursive: true });
+  await mkdir(skillsB, { recursive: true });
+
+  await writeFile(join(profileA, '.mcp.json'), JSON.stringify({
+    mcpServers: { 'cirno-srv': { command: 'node', args: ['cirno.js'] } },
+  }, null, 2));
+  await writeFile(join(profileB, '.mcp.json'), JSON.stringify({
+    mcpServers: { 'laptop-srv': { command: 'node', args: ['laptop.js'] } },
+  }, null, 2));
+
+  const memCreds = () => {
+    const store = new Map();
+    return {
+      readRecord: async k => store.get(k) ?? null,
+      modifyRecord: async (k, fn) => { const v = await fn(store.get(k) ?? null); if (v === null) store.delete(k); else store.set(k, v); return v; },
+    };
+  };
+  const gitConnect = cfg => createGit({ ...cfg, repo: bare, allowLocalRepo: true });
+  const emptyMgr = { listBundles: async () => [], listPlugins: async () => [] };
+  const hostA = syncService(emptyMgr, memCreds(), undefined, gitConnect, {
+    profileDir: profileA, dshHome: join(root, 'cirno'), skillsDir: skillsA, host: 'Cirno',
+  });
+  const hostB = syncService(emptyMgr, memCreds(), undefined, gitConnect, {
+    profileDir: profileB, dshHome: join(root, 'laptop'), skillsDir: skillsB, host: 'Laptop',
+  });
+
+  const gitCfg = { repo: 'git@example.com:owner/dsh-sync-test.git', branch: 'main', auth: 'ssh', authorName: 'Tester', authorEmail: 'tester@localhost' };
+  const statusA = await hostA({ action: 'save', transport: 'git', git: gitCfg, retention: 2, autoApply: false });
+  const statusB = await hostB({ action: 'save', transport: 'git', git: gitCfg, retention: 2, autoApply: false });
+  assert.equal(statusA.host, 'Cirno');
+  assert.equal(statusB.host, 'Laptop');
+
+  // Seed a legacy un-scoped backup directly under backup/mcp/
+  const rawGit = gitConnect(gitCfg);
+  const legacyDir = join(root, 'legacy-profile');
+  await mkdir(legacyDir, { recursive: true });
+  await writeFile(join(legacyDir, '.mcp.json'), JSON.stringify({ mcpServers: { 'legacy-srv': { command: 'echo', args: ['old'] } } }, null, 2));
+  const legacyCollected = await collectModuleData('mcp', { profileDir: legacyDir });
+  const legacyFiles = { 'mcp.json': Buffer.from(JSON.stringify({ version: 1, category: 'mcp', items: legacyCollected.items }) + '\n') };
+  const { describeSnapshot } = await import('../lib/backup.js');
+  await rawGit.backupWrite(describeSnapshot('20260101-000001', legacyFiles, '2026-01-01T00:00:01.000Z', 'mcp'), legacyFiles, 5, 'mcp', '');
+
+  // Both hosts create their own per-host backups
+  const createdA = await hostA({ action: 'backup_create', category: 'mcp' });
+  const createdB = await hostB({ action: 'backup_create', category: 'mcp' });
+  assert.equal(createdA.host, 'Cirno');
+  assert.equal(createdB.host, 'Laptop');
+
+  // Verify Git tree layout has per-host directories + hosts.json + legacy directory
+  const { stdout: treeOut } = await execFileAsync('git', ['--git-dir', bare, 'ls-tree', '-r', '--name-only', 'main']);
+  const treePaths = treeOut.trim().split('\n');
+  assert.ok(treePaths.includes('backup/hosts.json'), 'backup/hosts.json exists');
+  assert.ok(treePaths.includes('backup/Cirno/mcp/index.json'), 'Cirno backup index exists');
+  assert.ok(treePaths.includes('backup/Laptop/mcp/index.json'), 'Laptop backup index exists');
+  assert.ok(treePaths.includes('backup/mcp/index.json'), 'legacy backup index preserved');
+
+  // Laptop sees itself first + Cirno + hasLegacy=true, and only Laptop's own snapshot by default
+  const listB = await hostB({ action: 'backups', category: 'mcp' });
+  assert.equal(listB.host, 'Laptop');
+  assert.equal(listB.localHost, 'Laptop');
+  assert.deepEqual(listB.hosts, ['Laptop', 'Cirno']);
+  assert.equal(listB.hasLegacy, true);
+  assert.deepEqual(listB.items.map(i => i.id), [createdB.id]);
+
+  // Laptop switches host dropdown to Cirno and restores Cirno's backup onto Laptop
+  const listCirnoFromB = await hostB({ action: 'backups', category: 'mcp', host: 'Cirno' });
+  assert.equal(listCirnoFromB.host, 'Cirno');
+  assert.deepEqual(listCirnoFromB.items.map(i => i.id), [createdA.id]);
+
+  const restored = await hostB({ action: 'restore', category: 'mcp', host: 'Cirno', id: createdA.id });
+  assert.equal(restored.host, 'Cirno');
+  assert.equal(restored.overview.lastRestore.host, 'Cirno');
+  assert.ok(restored.safety, 'pre-restore safety snapshot created');
+
+  // Verify Laptop now has Cirno's MCP server, AND safety snapshot was saved to Laptop (not Cirno!)
+  const laptopMcp = JSON.parse(await readFile(join(profileB, '.mcp.json'), 'utf8'));
+  assert.ok(laptopMcp.mcpServers['cirno-srv'], 'Cirno MCP server restored onto Laptop');
+  const afterA = await hostA({ action: 'backups', category: 'mcp' });
+  const afterB = await hostB({ action: 'backups', category: 'mcp' });
+  assert.equal(afterA.items.length, 1, 'Cirno backup folder untouched by Laptop restore');
+  assert.equal(afterB.items.length, 2, 'Laptop backup folder received pre-restore safety snapshot');
+
+  // Verify Laptop can also browse and restore legacy un-scoped backup (host: '')
+  const listLegacy = await hostB({ action: 'backups', category: 'mcp', host: '' });
+  assert.equal(listLegacy.host, '');
+  assert.deepEqual(listLegacy.items.map(i => i.id), ['20260101-000001']);
+  await hostB({ action: 'restore', category: 'mcp', host: '', id: '20260101-000001' });
+  const laptopMcpLegacy = JSON.parse(await readFile(join(profileB, '.mcp.json'), 'utf8'));
+  assert.ok(laptopMcpLegacy.mcpServers['legacy-srv'], 'legacy backup restored cleanly');
+
+  await rm(root, { recursive: true, force: true });
+});

@@ -90,7 +90,7 @@ window.__ModuleLoader__.load({
       modules_header: 'Sync modules ({count} enabled)',
       diff_short: 'Diff',
       backup_short: 'Backups',
-      footer_backup_hint: 'Backups are stored remotely under backup/<module>/ via manual or scheduled backup.',
+      footer_backup_hint: 'Backups are stored per host under backup/<host>/<module>/ via manual or scheduled backup.',
       footer_secret_hint: 'API keys stay in the local credential store and are never synced.',
       direction_saved: 'Direction saved.',
       scope_plugins: 'Plugins',
@@ -198,7 +198,11 @@ window.__ModuleLoader__.load({
       backup_manage: 'Manage Backups',
       backup_now: 'Backup Now',
       backup_created: 'Backup created.',
-      backup_note: 'All backups are stored remotely under backup/<module>/ via manual or scheduled backup and keep the newest {retention}.',
+      backup_note: 'Backups are stored per host under backup/<host>/<module>/ via manual or scheduled backup and keep the newest {retention}.',
+      backup_host: 'Host',
+      backup_host_local: '{host} (this machine)',
+      backup_host_legacy: 'Legacy backups (un-scoped)',
+      confirm_restore_from_host: 'Restore {category} from host "{host}" backup {id}? Current local state will be backed up to this machine first.',
       backup_filename: 'File Name',
       backup_modified: 'Modified',
       backup_size: 'Size',
@@ -287,7 +291,7 @@ window.__ModuleLoader__.load({
       modules_header: '同步模块（{count} 项已启用）',
       diff_short: '差异',
       backup_short: '备份',
-      footer_backup_hint: '所有备份统一存放在远端 backup/<模块>/ 目录，由手动或定时备份独立执行，与同步互不影响',
+      footer_backup_hint: '各主机备份独立存放在远端 backup/<主机名>/<模块>/ 目录，由手动或定时备份执行，支持跨主机恢复',
       footer_secret_hint: 'API 密钥保留在本地凭据库，不参与同步',
       direction_saved: '方向已保存。',
       scope_plugins: '插件',
@@ -395,7 +399,11 @@ window.__ModuleLoader__.load({
       backup_manage: '备份管理',
       backup_now: '立即备份',
       backup_created: '备份已创建。',
-      backup_note: '所有备份均存放在远端 backup/<模块>/ 目录中，通过手动或定时备份创建并保留最新 {retention} 份。',
+      backup_note: '各主机备份独立存放在远端 backup/<主机名>/<模块>/ 目录中，每台主机保留最新 {retention} 份。',
+      backup_host: '主机',
+      backup_host_local: '{host}（本机）',
+      backup_host_legacy: '历史备份（未分主机）',
+      confirm_restore_from_host: '确定从主机「{host}」的备份 {id} 恢复 {category} 吗？恢复前会自动将本机当前配置备份到本机目录。',
       backup_filename: '文件名',
       backup_modified: '修改时间',
       backup_size: '大小',
@@ -717,6 +725,7 @@ window.__ModuleLoader__.load({
       const [modOpen, setModOpen] = useState({});
       const [modSelected, setModSelected] = useState({});
       const [modOutcomes, setModOutcomes] = useState({});
+      const [backupHost, setBackupHost] = useState(null);
       const active = useRef(null);
       const id = useId();
 
@@ -818,9 +827,10 @@ window.__ModuleLoader__.load({
 
       // Backup listing is secondary: a failure shows inside the card instead of
       // replacing the plugin status, and a stale list is better than none.
-      async function refreshBackups(signal, category = backupCategory) {
+      async function refreshBackups(signal, category = backupCategory, host = backupHost) {
         try {
-          const result = await request('backups', {category}, signal);
+          const body = host === null ? {category} : {category, host};
+          const result = await request('backups', body, signal);
           setBackups(result);
           const validIds = new Set((result?.items ?? []).map(item => item.id));
           setSelectedBackups(previous => {
@@ -830,22 +840,23 @@ window.__ModuleLoader__.load({
           });
         } catch (cause) {
           if (!signal?.aborted) {
-            setBackups({category, items: [], snapshots: [], local: [], error: cause instanceof Error ? cause.message : 'requestFailed'});
+            setBackups({category, host: host ?? saved?.host ?? '', items: [], snapshots: [], local: [], error: cause instanceof Error ? cause.message : 'requestFailed'});
           }
         }
       }
 
-      function loadBackups(category = backupCategory) {
+      function loadBackups(category = backupCategory, host = backupHost) {
         if (!configured) return;
-        void run('backups', signal => refreshBackups(signal, category));
+        void run('backups', signal => refreshBackups(signal, category, host));
       }
 
       function createBackupNow() {
         if (blocked) return;
         void run('backup_create', async signal => {
           const result = await request('backup_create', {category: backupCategory}, signal);
+          setBackupHost(null);
           if (result?.listing) setBackups(result.listing);
-          else await refreshBackups(signal, backupCategory);
+          else await refreshBackups(signal, backupCategory, null);
         }, 'backup_created');
       }
 
@@ -856,12 +867,13 @@ window.__ModuleLoader__.load({
           : t('confirm_delete_selected').replace('{count}', String(ids.length));
         if (!window.confirm(promptText)) return;
         void run('backup_delete', async signal => {
-          const result = await request('backup_delete', {category: backupCategory, ids}, signal);
+          const body = backupHost === null ? {category: backupCategory, ids} : {category: backupCategory, host: backupHost, ids};
+          const result = await request('backup_delete', body, signal);
           if (result?.items) {
             setBackups(result);
             setSelectedBackups(new Set());
           } else {
-            await refreshBackups(signal, backupCategory);
+            await refreshBackups(signal, backupCategory, backupHost);
           }
         }, 'backup_deleted');
       }
@@ -896,8 +908,8 @@ window.__ModuleLoader__.load({
       }
 
       const lastSilentAt = useRef(0);
-      const silentState = useRef({dirty: false, configured: false, page: 'sync', backupCategory: 'plugins'});
-      silentState.current = {dirty, configured, page, backupCategory};
+      const silentState = useRef({dirty: false, configured: false, page: 'sync', backupCategory: 'plugins', backupHost: null});
+      silentState.current = {dirty, configured, page, backupCategory, backupHost};
 
       useEffect(() => {
         void load();
@@ -910,7 +922,7 @@ window.__ModuleLoader__.load({
             if (active.current || silentState.current.dirty) return;
             applySettings(value);
             if (silentState.current.page === 'backup' && configuredOf(value)) {
-              void refreshBackups(undefined, silentState.current.backupCategory);
+              void refreshBackups(undefined, silentState.current.backupCategory, silentState.current.backupHost);
             }
           }).catch(() => {});
         };
@@ -1323,12 +1335,19 @@ window.__ModuleLoader__.load({
 
       function restore(snapshotId, displayName) {
         if (blocked) return;
-        const msg = backupCategory === 'plugins'
-          ? t('confirm_restore').replace('{id}', displayName || snapshotId)
-          : t('confirm_restore_module').replace('{id}', displayName || snapshotId).replace('{category}', t(`scope_${backupCategory}`));
+        const localHostName = backups?.localHost ?? saved?.host ?? '';
+        const selectedHost = backupHost ?? backups?.host ?? localHostName;
+        const isOtherHost = selectedHost !== localHostName;
+        const hostLabel = selectedHost === '' ? t('backup_host_legacy') : selectedHost;
+        const msg = isOtherHost
+          ? t('confirm_restore_from_host').replace('{host}', hostLabel).replace('{id}', displayName || snapshotId).replace('{category}', t(`scope_${backupCategory}`))
+          : (backupCategory === 'plugins'
+            ? t('confirm_restore').replace('{id}', displayName || snapshotId)
+            : t('confirm_restore_module').replace('{id}', displayName || snapshotId).replace('{category}', t(`scope_${backupCategory}`)));
         if (!window.confirm(msg)) return;
         void run('restore', async signal => {
-          const value = await request('restore', {category: backupCategory, id: snapshotId}, signal);
+          const body = backupHost === null ? {category: backupCategory, id: snapshotId} : {category: backupCategory, host: backupHost, id: snapshotId};
+          const value = await request('restore', body, signal);
           if (backupCategory === 'plugins') {
             if (value?.overview) setOverview(value.overview);
             const kept = Array.isArray(value?.extra)
@@ -1344,7 +1363,7 @@ window.__ModuleLoader__.load({
             setModPlans(prev => ({...prev, [backupCategory]: null}));
             setModOpen(prev => ({...prev, [backupCategory]: false}));
           }
-          await refreshBackups(signal, backupCategory);
+          await refreshBackups(signal, backupCategory, backupHost);
         }, 'restored');
       }
 
@@ -1512,6 +1531,12 @@ window.__ModuleLoader__.load({
 
       function backupPage() {
         const items = normalizeBackupItems();
+        const localHostName = backups?.localHost ?? saved?.host ?? '';
+        const activeHost = backupHost ?? backups?.host ?? localHostName;
+        const hostOptions = Array.isArray(backups?.hosts) && backups.hosts.length > 0
+          ? backups.hosts
+          : (localHostName ? [localHostName] : []);
+        const showLegacyOption = Boolean(backups?.hasLegacy) || activeHost === '';
         const allSelected = items.length > 0 && items.every(item => selectedBackups.has(item.id));
         const toggleAll = checked => setSelectedBackups(checked ? new Set(items.map(item => item.id)) : new Set());
         const toggleOne = (snapshotId, checked) => setSelectedBackups(previous => {
@@ -1598,9 +1623,22 @@ window.__ModuleLoader__.load({
                   },
                 }, t(`scope_${scope.id}`)))),
               h('div', {className: 'kds-row'},
+                (hostOptions.length > 0 || showLegacyOption) && h('select', {
+                  className: 'kds-compact-ctl', 'aria-label': t('backup_host'),
+                  value: activeHost, disabled: !!busy || dirty,
+                  onChange: event => {
+                    const nextHost = event.target.value;
+                    setBackupHost(nextHost);
+                    setSelectedBackups(new Set());
+                    loadBackups(backupCategory, nextHost);
+                  },
+                },
+                  ...hostOptions.map(hostName => h('option', {key: hostName, value: hostName},
+                    hostName === localHostName ? t('backup_host_local').replace('{host}', hostName) : hostName)),
+                  showLegacyOption && h('option', {key: '__legacy__', value: ''}, t('backup_host_legacy'))),
                 h('button', {
                   type: 'button', className: 'kds-ghost kds-sm', disabled: !!busy || dirty,
-                  onClick: () => loadBackups(backupCategory),
+                  onClick: () => loadBackups(backupCategory, backupHost),
                 }, t('backup_refresh')),
                 h('button', {
                   type: 'button', className: 'kds-danger kds-sm',

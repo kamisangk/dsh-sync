@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  CATEGORIES, PLUGIN_FILES, assertCategory, collectPluginFiles, deleteLocal, describeSnapshot, digest, encodeIndex, indexPath, listLocal, localSnapshotStats, mergeIndex,
+  CATEGORIES, HOSTS_PATH, PLUGIN_FILES, assertCategory, assertHost, encodeHosts, parseHosts, sanitizeHost, collectPluginFiles, deleteLocal, describeSnapshot, digest, encodeIndex, indexPath, listLocal, localSnapshotStats, mergeIndex,
   parseIndex, parsePluginList, pruneLocal, readLocal, removeFromIndex, restoreItems, snapshotId, snapshotName, snapshotPrefix, verifyFiles, writeLocal,
 } from '../lib/backup.js';
 
@@ -172,4 +172,28 @@ test('categories, removeFromIndex, deleteLocal and localSnapshotStats work safel
   assert.deepEqual(removedLocal, ['20260101-000001']);
   assert.deepEqual(await listLocal(root), ['20260101-000002']);
   await assert.rejects(deleteLocal(root, ['../escape']), /Invalid snapshot id/);
+});
+
+test('per-host backup paths, host sanitization, and hosts registry round-trip cleanly', () => {
+  assert.equal(sanitizeHost('Cirno'), 'Cirno');
+  assert.equal(sanitizeHost('my-laptop.local'), 'my-laptop.local');
+  assert.equal(sanitizeHost('  My Host / 01  '), 'My-Host-01');
+  assert.equal(sanitizeHost(''), 'default-host');
+  assert.equal(sanitizeHost('plugins'), 'default-host');
+  assert.equal(sanitizeHost('hosts.json'), 'default-host');
+
+  assert.equal(assertHost(''), '');
+  assert.equal(assertHost('Cirno'), 'Cirno');
+  assert.throws(() => assertHost('../etc'), /Invalid backup host/);
+  assert.throws(() => assertHost('plugins'), /Invalid backup host/);
+  assert.throws(() => assertHost('hosts.json'), /Invalid backup host/);
+
+  assert.equal(snapshotPrefix('plugins', 'Cirno'), 'backup/Cirno/plugins/');
+  assert.equal(indexPath('mcp', 'Cirno'), 'backup/Cirno/mcp/index.json');
+  assert.equal(snapshotPrefix('plugins', ''), 'backup/plugins/');
+  assert.equal(indexPath('mcp', ''), 'backup/mcp/index.json');
+
+  const encoded = encodeHosts(['Laptop', 'Cirno', 'Laptop']);
+  assert.equal(HOSTS_PATH, 'backup/hosts.json');
+  assert.deepEqual(parseHosts(JSON.parse(encoded)), ['Cirno', 'Laptop']);
 });

@@ -142,3 +142,38 @@ test('backupWrite and backupDelete succeed across devices on lock-mode servers w
   assert.deepEqual((await machineB.backupRead('plugins')).snapshots.map(s => s.id), ['20260101-000002'])
   assert.equal(server.locks.size, 0, 'all backup index locks are released')
 })
+
+test('per-host WebDAV backups isolate retention per host, register hosts.json, and preserve legacy snapshots', async () => {
+  const server = mockLockDav({ ignorePreconditions: true, weakEtag: true })
+  const davA = createDav(config, server.fetcher)
+  const davB = createDav(config, server.fetcher)
+
+  const a1 = { 'plugins.json': Buffer.from('{"version":1,"entries":[{"name":"a1"}]}\n') }
+  const a2 = { 'plugins.json': Buffer.from('{"version":1,"entries":[{"name":"a2"}]}\n') }
+  const b1 = { 'plugins.json': Buffer.from('{"version":1,"entries":[{"name":"b1"}]}\n') }
+  const legacy = { 'plugins.json': Buffer.from('{"version":1,"entries":[{"name":"old"}]}\n') }
+
+  // Legacy un-scoped backup coexists under backup/plugins/
+  await davA.backupWrite(describeSnapshot('20260101-000000', legacy, '2026-01-01T00:00:00.000Z', 'plugins'), legacy, 5, 'plugins', '')
+
+  // Per-host backups with retention=1 for Cirno and Laptop
+  await davA.backupWrite(describeSnapshot('20260101-000001', a1, '2026-01-01T00:00:01.000Z', 'plugins'), a1, 1, 'plugins', 'Cirno')
+  await davB.backupWrite(describeSnapshot('20260101-000002', b1, '2026-01-01T00:00:02.000Z', 'plugins'), b1, 1, 'plugins', 'Laptop')
+  await davA.backupWrite(describeSnapshot('20260101-000003', a2, '2026-01-01T00:00:03.000Z', 'plugins'), a2, 1, 'plugins', 'Cirno')
+
+  assert.deepEqual(await davB.backupHosts(), ['Cirno', 'Laptop'])
+  assert.deepEqual((await davA.backupRead('plugins', 'Cirno')).snapshots.map(s => s.id), ['20260101-000003'])
+  assert.deepEqual((await davB.backupRead('plugins', 'Laptop')).snapshots.map(s => s.id), ['20260101-000002'])
+  assert.deepEqual((await davB.backupRead('plugins', '')).snapshots.map(s => s.id), ['20260101-000000'])
+
+  // Cross-host fetch works without touching the other host
+  const fetchedCirno = await davB.backupFetch('20260101-000003', 'plugins', 'Cirno')
+  assert.match(fetchedCirno['plugins.json'].toString('utf8'), /"a2"/)
+
+  // Deleting Laptop's backup leaves Cirno and legacy intact
+  await davB.backupDelete(['20260101-000002'], 'plugins', 'Laptop')
+  assert.deepEqual((await davB.backupRead('plugins', 'Laptop')).snapshots, [])
+  assert.deepEqual((await davA.backupRead('plugins', 'Cirno')).snapshots.map(s => s.id), ['20260101-000003'])
+  assert.deepEqual((await davA.backupRead('plugins', '')).snapshots.map(s => s.id), ['20260101-000000'])
+  assert.equal(server.locks.size, 0, 'all locks released')
+})
