@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (2026-12-03)
+
+### Features
+- **Per-Host Isolated Remote Backups**: Remote backups are now organized by hostname under `backup/<host>/<module>/<YYYYMMDD-HHMMSS>/` with per-host indices (`backup/<host>/<module>/index.json`) and a shared host registry (`backup/hosts.json`), so each machine maintains independent retention counts.
+- **Cross-Host Restore & Legacy Compatibility**: Added a host selector dropdown in the Backup tab to browse, restore, or delete snapshots from any host (while always saving the pre-restore safety snapshot to the local host), plus automatic read/restore support for legacy un-scoped `backup/<module>/` snapshots.
+
 ## 0.2.0 (2026-12-02)
 
 ### Features
